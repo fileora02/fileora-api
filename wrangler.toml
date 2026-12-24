@@ -1,1 +1,3 @@
-npx wrangler deploy --config ./wrangler.toml
+name = "fileora-api"
+main = "worker.js"
+compatibility_date = "2026-12-25"
