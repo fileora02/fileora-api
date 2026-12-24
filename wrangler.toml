@@ -1,4 +1,4 @@
 
 name = "fileora-api"
-main = "worker.js"
+main = "Worker.js"
 compatibility_date = "2026-12-25"
