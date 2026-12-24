@@ -1,1 +1,1 @@
-npx wrangler deploy worker.js --name fileora-api --compatibility-date 2026-12-25
+npx wrangler deploy --config ./wrangler.toml
