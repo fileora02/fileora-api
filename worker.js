@@ -1,3 +1,4 @@
+
 // ====================================================
 // FILEORA API — COMPLETE WORKER
 // ====================================================
@@ -233,7 +234,6 @@ export default {
 
         const safeName = safeFileName(displayName);
 
-        // Raw Cloudinary public IDs must retain the extension.
         const publicId =
           CONFIG.CLOUDINARY_FOLDER + "/" +
           crypto.randomUUID() + "_" + safeName;
@@ -491,28 +491,31 @@ export default {
       }
 
       // ==================================================
-      // AUTHORIZE ONE DOWNLOADABLE FILE
+      // SECURE FILE DOWNLOAD — STREAM THROUGH FILEORA
       // ==================================================
 
       if (
-        url.pathname === "/api/downloads/authorize" &&
-        method === "POST"
+        url.pathname === "/api/downloads/file" &&
+        method === "GET"
       ) {
-        const body = await readBody(request);
+        const productId = cleanId(
+          url.searchParams.get("productId")
+        );
 
-        const productId = cleanId(body.productId);
-        const fileIndex = Number(body.fileIndex);
+        const indexText =
+          url.searchParams.get("fileIndex");
 
         if (
           !productId ||
-          !Number.isInteger(fileIndex) ||
-          fileIndex < 0
+          !/^\d{1,4}$/.test(String(indexText || ""))
         ) {
           throw new HttpError(
             "Product ID and valid file index are required.",
             400
           );
         }
+
+        const fileIndex = Number(indexText);
 
         const product = await firebaseGet(
           env,
@@ -526,7 +529,10 @@ export default {
           );
         }
 
-        if (product.sellerUid === user.uid) {
+        if (
+          !product.sellerUid ||
+          product.sellerUid === user.uid
+        ) {
           throw new HttpError(
             "You cannot download your own product.",
             403
@@ -560,10 +566,11 @@ export default {
 
         if (
           !Array.isArray(product.files) ||
-          !product.files.length
+          !product.files.length ||
+          fileIndex >= product.files.length
         ) {
           throw new HttpError(
-            "This product has no secure downloadable files. The seller must upload its files again.",
+            "This product has no available downloadable file.",
             404
           );
         }
@@ -593,35 +600,37 @@ export default {
           );
         }
 
-        const expiresAt =
-          Math.floor(Date.now() / 1000) +
-          CONFIG.DOWNLOAD_LINK_SECONDS;
-
-        const downloadUrl = await cloudinaryAssetDownloadUrl(
-          env,
-          selectedFile,
-          expiresAt
+        const fileName = safeFileName(
+          selectedFile.fileName || "fileora-download"
         );
 
         const filePath =
           "downloads/" + user.uid + "/" +
           productId + "/files/" + fileIndex;
 
-        const previous = await firebaseGet(env, filePath);
+        const previous = await firebaseGet(
+          env,
+          filePath
+        );
+
+        const wasPreviouslyCompleted =
+          previous && previous.status === "completed";
+
+        const startedAt = Date.now();
 
         await firebasePut(env, filePath, {
           buyerUid: user.uid,
           productId: productId,
           fileIndex: fileIndex,
-          fileName: selectedFile.fileName || "Download",
-          status:
-            previous && previous.status === "completed"
-              ? "completed"
-              : "authorized",
-          authorizedAt: Date.now(),
-          expiresAt: expiresAt,
+          fileName: fileName,
+          status: "streaming",
+          startedAt: startedAt,
+          previousCompletedAt:
+            wasPreviouslyCompleted
+              ? previous.completedAt || null
+              : null,
           purchaseReference:
-            purchase ? purchase.reference : null
+            purchase ? purchase.reference || null : null
         });
 
         await firebasePatch(
@@ -630,119 +639,190 @@ export default {
           {
             buyerUid: user.uid,
             productId: productId,
-            status: "authorized",
-            authorizedAt: Date.now()
+            status: "streaming",
+            startedAt: startedAt
           }
         );
 
-        return response({
-          success: true,
-          downloadUrl: downloadUrl,
-          fileName: selectedFile.fileName || "Download",
-          expiresAt: expiresAt,
-          message: "Download authorized."
-        }, 200, headers);
-      }
+        const expiresAt =
+          Math.floor(Date.now() / 1000) +
+          CONFIG.DOWNLOAD_LINK_SECONDS;
 
-      // ==================================================
-      // RECORD DOWNLOAD COMPLETION
-      // ==================================================
-
-      if (
-        url.pathname === "/api/downloads/complete" &&
-        method === "POST"
-      ) {
-        const body = await readBody(request);
-
-        const productId = cleanId(body.productId);
-        const fileIndex = Number(body.fileIndex);
-
-        if (
-          !productId ||
-          !Number.isInteger(fileIndex) ||
-          fileIndex < 0
-        ) {
-          throw new HttpError(
-            "Invalid download details.",
-            400
-          );
-        }
-
-        const filePath =
-          "downloads/" + user.uid + "/" +
-          productId + "/files/" + fileIndex;
-
-        const download = await firebaseGet(env, filePath);
-
-        if (!download) {
-          throw new HttpError(
-            "Download authorization not found.",
-            404
-          );
-        }
-
-        if (download.status === "completed") {
-          return response({
-            success: true,
-            message: "Download already recorded."
-          }, 200, headers);
-        }
-
-        if (
-          download.status !== "authorized" ||
-          Number(download.expiresAt || 0) <
-            Math.floor(Date.now() / 1000)
-        ) {
-          throw new HttpError(
-            "Download authorization expired. Request a new download.",
-            403
-          );
-        }
-
-        const product = await firebaseGet(
-          env,
-          "products/" + productId
-        );
-
-        if (!product) {
-          throw new HttpError(
-            "Product not found.",
-            404
-          );
-        }
-
-        if (Number(product.price) > 0) {
-          const purchase = await firebaseGet(
+        const downloadUrl =
+          await cloudinaryAssetDownloadUrl(
             env,
-            "purchases/" + user.uid + "/" + productId
+            selectedFile,
+            expiresAt
           );
 
-          if (!purchase || purchase.status !== "paid") {
-            throw new HttpError(
-              "Paid purchase could not be verified.",
-              403
-            );
-          }
+        let cloudinaryResponse;
+
+        try {
+          cloudinaryResponse = await fetch(downloadUrl, {
+            method: "GET",
+            redirect: "follow"
+          });
+        } catch (error) {
+          await restoreDownloadStatus(
+            env,
+            filePath,
+            user.uid,
+            productId,
+            wasPreviouslyCompleted,
+            previous
+          );
+
+          throw new HttpError(
+            "Could not connect to secure file storage.",
+            502
+          );
         }
 
-        await firebasePatch(env, filePath, {
-          status: "completed",
-          completedAt: Date.now()
+        if (
+          !cloudinaryResponse.ok ||
+          !cloudinaryResponse.body
+        ) {
+          let detail = "";
+
+          try {
+            detail = await cloudinaryResponse.text();
+          } catch (e) {}
+
+          await restoreDownloadStatus(
+            env,
+            filePath,
+            user.uid,
+            productId,
+            wasPreviouslyCompleted,
+            previous
+          );
+
+          throw new HttpError(
+            "Secure file delivery failed. " +
+            detail.slice(0, 180),
+            502
+          );
+        }
+
+        const reader = cloudinaryResponse.body.getReader();
+
+        const stream = new ReadableStream({
+          async pull(controller) {
+            try {
+              const result = await reader.read();
+
+              if (result.done) {
+                const completedAt = Date.now();
+
+                await firebasePatch(
+                  env,
+                  filePath,
+                  {
+                    status: "completed",
+                    completedAt: completedAt
+                  }
+                );
+
+                await firebasePatch(
+                  env,
+                  "downloads/" + user.uid + "/" + productId,
+                  {
+                    status: "completed",
+                    completedAt: completedAt
+                  }
+                );
+
+                controller.close();
+                return;
+              }
+
+              controller.enqueue(result.value);
+
+            } catch (error) {
+              try {
+                await restoreDownloadStatus(
+                  env,
+                  filePath,
+                  user.uid,
+                  productId,
+                  wasPreviouslyCompleted,
+                  previous
+                );
+              } catch (e) {}
+
+              controller.error(error);
+            }
+          },
+
+          async cancel(reason) {
+            try {
+              await reader.cancel(reason);
+            } catch (e) {}
+
+            try {
+              await restoreDownloadStatus(
+                env,
+                filePath,
+                user.uid,
+                productId,
+                wasPreviouslyCompleted,
+                previous
+              );
+            } catch (e) {}
+          }
         });
 
-        await firebasePatch(
-          env,
-          "downloads/" + user.uid + "/" + productId,
-          {
-            status: "completed",
-            completedAt: Date.now()
-          }
+        const downloadHeaders = new Headers();
+
+        downloadHeaders.set(
+          "Content-Type",
+          "application/octet-stream"
         );
 
-        return response({
-          success: true,
-          message: "Download completion recorded."
-        }, 200, headers);
+        downloadHeaders.set(
+          "Content-Disposition",
+          'attachment; filename="' + fileName + '"'
+        );
+
+        downloadHeaders.set(
+          "Cache-Control",
+          "no-store, no-cache, must-revalidate"
+        );
+
+        downloadHeaders.set(
+          "Pragma",
+          "no-cache"
+        );
+
+        downloadHeaders.set(
+          "X-Content-Type-Options",
+          "nosniff"
+        );
+
+        downloadHeaders.set(
+          "Access-Control-Allow-Origin",
+          "*"
+        );
+
+        downloadHeaders.set(
+          "Access-Control-Allow-Headers",
+          "Authorization, Content-Type"
+        );
+
+        const contentLength =
+          cloudinaryResponse.headers.get("Content-Length");
+
+        if (contentLength) {
+          downloadHeaders.set(
+            "Content-Length",
+            contentLength
+          );
+        }
+
+        return new Response(stream, {
+          status: 200,
+          headers: downloadHeaders
+        });
       }
 
       // ==================================================
@@ -1232,6 +1312,47 @@ function safeFileName(value) {
   }
 
   return name.slice(0, 150);
+}
+
+// ====================================================
+// RESTORE DOWNLOAD STATUS AFTER INTERRUPTED STREAM
+// ====================================================
+
+async function restoreDownloadStatus(
+  env,
+  filePath,
+  uid,
+  productId,
+  wasPreviouslyCompleted,
+  previous
+) {
+  const status = wasPreviouslyCompleted
+    ? "completed"
+    : "interrupted";
+
+  const update = {
+    status: status,
+    interruptedAt: Date.now()
+  };
+
+  if (
+    wasPreviouslyCompleted &&
+    previous &&
+    previous.completedAt
+  ) {
+    update.completedAt = previous.completedAt;
+  }
+
+  await firebasePatch(env, filePath, update);
+
+  await firebasePatch(
+    env,
+    "downloads/" + uid + "/" + productId,
+    {
+      status: status,
+      updatedAt: Date.now()
+    }
+  );
 }
 
 // ====================================================
@@ -1907,7 +2028,6 @@ async function completePayment(env, reference) {
 
   const now = Date.now();
 
-  // Credit seller wallet exactly once.
   await updateWalletOnce(
     env,
     payment.sellerUid,
