@@ -1,5 +1,8 @@
+
 name = "fileora-api"
 main = "worker.js"
 compatibility_date = "2026-12-25"
 
-
+[observability]
+enabled = true
+head_sampling_rate = 1
