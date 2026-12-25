@@ -878,8 +878,9 @@ export default {
         });
       }
 
+
       // ==================================================
-      // GET REVIEWS
+      // GET REVIEWS AND REVIEW ELIGIBILITY
       // GET /api/reviews?productId=PRODUCT_ID
       // ==================================================
 
@@ -947,10 +948,16 @@ export default {
 
               const review = {
                 buyerUid: uid,
-                name: String(item.name || "Buyer").slice(0, 80),
+                name: String(
+                  item.name || "Buyer"
+                ).slice(0, 80),
                 rating: rating,
-                comment: String(item.comment || "").slice(0, 2000),
-                createdAt: Number(item.createdAt || 0),
+                comment: String(
+                  item.comment || ""
+                ).slice(0, 2000),
+                createdAt: Number(
+                  item.createdAt || 0
+                ),
                 verifiedPurchase:
                   item.verifiedPurchase === true
               };
@@ -977,16 +984,105 @@ export default {
               ) / 100
             : 0;
 
+        // A seller cannot review their own product.
+
+        const isSeller =
+          product.sellerUid === user.uid;
+
+        // Paid products require a confirmed purchase.
+        // Free products do not require a purchase.
+
+        const price = Number(product.price || 0);
+
+        let hasPaidPurchase = price <= 0;
+
+        if (price > 0) {
+          const purchase = await firebaseGet(
+            env,
+            "purchases/" +
+            user.uid + "/" +
+            productId
+          );
+
+          hasPaidPurchase =
+            !!purchase &&
+            purchase.status === "paid";
+        }
+
+        // Check the actual download records.
+        // The download endpoint stores each file at:
+        // downloads/{uid}/{productId}/files/{index}
+
+        let hasCompletedDownload = false;
+
+        const productFiles = Array.isArray(product.files)
+          ? product.files
+          : [];
+
+        for (
+          let i = 0;
+          i < productFiles.length;
+          i++
+        ) {
+          const fileRecord = await firebaseGet(
+            env,
+            "downloads/" +
+            user.uid + "/" +
+            productId +
+            "/files/" +
+            i
+          );
+
+          if (
+            fileRecord &&
+            fileRecord.status === "completed"
+          ) {
+            hasCompletedDownload = true;
+            break;
+          }
+        }
+
+        const hasReviewed =
+          myReview !== null;
+
+        let canReview = true;
+        let canReviewReason = "";
+
+        if (isSeller) {
+          canReview = false;
+          canReviewReason =
+            "You cannot review your own product.";
+        } else if (hasReviewed) {
+          canReview = false;
+          canReviewReason =
+            "You have already reviewed this product.";
+        } else if (!hasPaidPurchase) {
+          canReview = false;
+          canReviewReason =
+            "Purchase this product before reviewing.";
+        } else if (!hasCompletedDownload) {
+          canReview = false;
+          canReviewReason =
+            "Download this product before reviewing.";
+        }
+
         return response({
           success: true,
           productId: productId,
           reviews: reviews,
           reviewCount: reviewCount,
           averageRating: averageRating,
-          hasReviewed: myReview !== null,
-          myReview: myReview
+          hasReviewed: hasReviewed,
+          myReview: myReview,
+          isSeller: isSeller,
+          hasPaidPurchase: hasPaidPurchase,
+          hasCompletedDownload: hasCompletedDownload,
+          canReview: canReview,
+          canReviewReason: canReviewReason
         }, 200, headers);
       }
+
+
 
       // ==================================================
       // SUBMIT REVIEW
@@ -1031,8 +1127,38 @@ export default {
           );
         }
 
-        // A paid product requires a confirmed purchase.
-        const isPaid = Number(product.price) > 0;
+        // Never allow sellers to review their own products.
+
+        if (product.sellerUid === user.uid) {
+          throw new HttpError(
+            "You cannot review your own product.",
+            403
+          );
+        }
+
+        if (!product.sellerUid) {
+          throw new HttpError(
+            "This product has no valid seller.",
+            400
+          );
+        }
+
+        // Paid products require a confirmed purchase.
+        // Free products can be reviewed after downloading.
+
+        const price = Number(product.price || 0);
+
+        if (
+          !Number.isFinite(price) ||
+          price < 0
+        ) {
+          throw new HttpError(
+            "Invalid product price.",
+            400
+          );
+        }
+
+        const isPaid = price > 0;
 
         if (isPaid) {
           const purchase = await firebaseGet(
@@ -1053,14 +1179,8 @@ export default {
           }
         }
 
-        // IMPORTANT:
-        // The download endpoint stores file records at:
-        // downloads/{uid}/{productId}/files/{fileIndex}
-        //
-        // It does NOT store them inside a nested files
-        // object at the parent download record.
-        //
-        // Check each actual file record.
+        // Check the real download records.
+        // A completed download of at least one file is enough.
 
         const productFiles = Array.isArray(product.files)
           ? product.files
@@ -1098,6 +1218,8 @@ export default {
           );
         }
 
+        // One review per buyer per product.
+
         const reviewPath =
           "reviews/" +
           productId + "/" +
@@ -1114,6 +1236,8 @@ export default {
             409
           );
         }
+
+        // Get buyer profile.
 
         const profile = await firebaseGet(
           env,
@@ -1140,10 +1264,11 @@ export default {
 
         return response({
           success: true,
-          message: "Review submitted.",
+          message: "Review submitted successfully.",
           review: review
         }, 201, headers);
       }
+
 
       // SELLER EARNINGS
 
