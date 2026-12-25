@@ -1,4 +1,7 @@
-// FILEORA API
+// ====================================================
+// FILEORA API — COMPLETE WORKER
+// ====================================================
+
 const CONFIG = {
   APP_NAME: "FILEORA",
   ADMIN_EMAIL: "brianyt945@gmail.com",
@@ -7,7 +10,11 @@ const CONFIG = {
   SELLER_PERCENT: 85,
   MIN_WITHDRAWAL_CENTS: 200,
   MAX_BODY_SIZE: 1024 * 1024,
+  MAX_SELLER_FILE_SIZE: 5 * 1024 * 1024,
+  DOWNLOAD_LINK_SECONDS: 600,
   FIREBASE_PROJECT_ID: "fileora-7bf62",
+  CLOUDINARY_CLOUD: "gantywfj",
+  CLOUDINARY_FOLDER: "fileora/downloads",
   PAYSTACK_CALLBACK:
     "https://fileora-api.brianyt945.workers.dev/payment/callback"
 };
@@ -35,7 +42,10 @@ export default {
     };
 
     if (method === "OPTIONS") {
-      return new Response(null, { status: 204, headers });
+      return new Response(null, {
+        status: 204,
+        headers: headers
+      });
     }
 
     try {
@@ -51,7 +61,7 @@ export default {
         );
       }
 
-      // Public health endpoint
+      // PUBLIC HEALTH
       if (url.pathname === "/" && method === "GET") {
         return response({
           success: true,
@@ -71,13 +81,12 @@ export default {
         }, 200, headers);
       }
 
-      // Paystack webhook
+      // PAYSTACK WEBHOOK
       if (
         url.pathname === "/paystack/webhook" &&
         method === "POST"
       ) {
         const raw = await request.text();
-
         const signature =
           request.headers.get("x-paystack-signature");
 
@@ -88,7 +97,10 @@ export default {
         );
 
         if (!valid) {
-          throw new HttpError("Invalid Paystack signature.", 401);
+          throw new HttpError(
+            "Invalid Paystack signature.",
+            401
+          );
         }
 
         let event;
@@ -96,7 +108,10 @@ export default {
         try {
           event = JSON.parse(raw);
         } catch (e) {
-          throw new HttpError("Invalid webhook JSON.", 400);
+          throw new HttpError(
+            "Invalid webhook JSON.",
+            400
+          );
         }
 
         if (
@@ -110,7 +125,7 @@ export default {
         return response({ received: true }, 200, headers);
       }
 
-      // Paystack callback
+      // PAYSTACK CALLBACK
       if (
         url.pathname === "/payment/callback" &&
         method === "GET"
@@ -120,7 +135,10 @@ export default {
         );
 
         if (!reference) {
-          throw new HttpError("Missing payment reference.", 400);
+          throw new HttpError(
+            "Missing payment reference.",
+            400
+          );
         }
 
         const paid = await completePayment(env, reference);
@@ -133,9 +151,10 @@ export default {
         }, 200, headers);
       }
 
-      // All remaining routes require Firebase authentication.
+      // FIREBASE AUTHENTICATION
       const user = await authenticate(request, env);
 
+      // CURRENT USER
       if (
         url.pathname === "/api/me" &&
         method === "GET"
@@ -147,9 +166,145 @@ export default {
         }, 200, headers);
       }
 
-      // ------------------------------------------------
+      // ==================================================
+      // SECURE CLOUDINARY FILE UPLOAD
+      // ==================================================
+
+      if (
+        url.pathname === "/api/files/upload" &&
+        method === "POST"
+      ) {
+        if (
+          !env.CLOUDINARY_API_KEY ||
+          !env.CLOUDINARY_API_SECRET
+        ) {
+          throw new HttpError(
+            "Cloudinary credentials are missing.",
+            503
+          );
+        }
+
+        let form;
+
+        try {
+          form = await request.formData();
+        } catch (e) {
+          throw new HttpError(
+            "Invalid multipart upload.",
+            400
+          );
+        }
+
+        const file = form.get("file");
+        const displayName = String(
+          form.get("displayName") || "fileora-download"
+        ).trim();
+
+        if (
+          !file ||
+          typeof file.size !== "number" ||
+          typeof file.stream !== "function"
+        ) {
+          throw new HttpError(
+            "Please select a downloadable file.",
+            400
+          );
+        }
+
+        if (file.size <= 0) {
+          throw new HttpError(
+            "The selected file is empty.",
+            400
+          );
+        }
+
+        const admin =
+          user.email === CONFIG.ADMIN_EMAIL.toLowerCase();
+
+        if (
+          !admin &&
+          file.size > CONFIG.MAX_SELLER_FILE_SIZE
+        ) {
+          throw new HttpError(
+            "Ordinary sellers can upload files up to 5 MB each.",
+            413
+          );
+        }
+
+        const safeName = safeFileName(displayName);
+
+        // Raw Cloudinary public IDs must retain the extension.
+        const publicId =
+          CONFIG.CLOUDINARY_FOLDER + "/" +
+          crypto.randomUUID() + "_" + safeName;
+
+        const timestamp = Math.floor(Date.now() / 1000);
+
+        const uploadParameters = {
+          public_id: publicId,
+          timestamp: String(timestamp),
+          type: "authenticated"
+        };
+
+        const signature = await cloudinarySignature(
+          uploadParameters,
+          env.CLOUDINARY_API_SECRET
+        );
+
+        const uploadForm = new FormData();
+
+        uploadForm.append("file", file, safeName);
+        uploadForm.append("public_id", publicId);
+        uploadForm.append("timestamp", String(timestamp));
+        uploadForm.append("type", "authenticated");
+        uploadForm.append("api_key", env.CLOUDINARY_API_KEY);
+        uploadForm.append("signature", signature);
+
+        const cloudinaryResponse = await fetch(
+          "https://api.cloudinary.com/v1_1/" +
+          CONFIG.CLOUDINARY_CLOUD +
+          "/raw/upload",
+          {
+            method: "POST",
+            body: uploadForm
+          }
+        );
+
+        const uploaded = await cloudinaryResponse.json();
+
+        if (
+          !cloudinaryResponse.ok ||
+          !uploaded.asset_id ||
+          !uploaded.public_id ||
+          uploaded.type !== "authenticated"
+        ) {
+          throw new HttpError(
+            uploaded.error && uploaded.error.message
+              ? uploaded.error.message
+              : "Secure Cloudinary upload failed.",
+            502
+          );
+        }
+
+        return response({
+          success: true,
+          file: {
+            fileName: safeName,
+            assetId: uploaded.asset_id,
+            publicId: uploaded.public_id,
+            resourceType: "raw",
+            deliveryType: "authenticated",
+            format: uploaded.format || "",
+            version: uploaded.version || 0,
+            bytes: uploaded.bytes || file.size,
+            ownerUid: user.uid
+          }
+        }, 200, headers);
+      }
+
+      // ==================================================
       // INITIALIZE PAYMENT
-      // ------------------------------------------------
+      // ==================================================
 
       if (
         url.pathname === "/api/payments/initialize" &&
@@ -159,7 +314,10 @@ export default {
         const productId = cleanId(body.productId);
 
         if (!productId) {
-          throw new HttpError("Product ID required.", 400);
+          throw new HttpError(
+            "Product ID required.",
+            400
+          );
         }
 
         const product = await firebaseGet(
@@ -168,18 +326,24 @@ export default {
         );
 
         if (!product || !product.title) {
-          throw new HttpError("Product not found.", 404);
+          throw new HttpError(
+            "Product not found.",
+            404
+          );
         }
 
         const price = Number(product.price);
 
         if (!Number.isFinite(price) || price <= 0) {
-          throw new HttpError("Invalid product price.", 400);
+          throw new HttpError(
+            "Invalid product price.",
+            400
+          );
         }
 
         if (price < 2) {
           throw new HttpError(
-            "This product is below the configured $2 minimum. Confirm the current Paystack minimum for your account before changing this limit.",
+            "This product is below the configured $2 minimum. Confirm the current Paystack minimum before changing this limit.",
             400
           );
         }
@@ -195,6 +359,7 @@ export default {
         }
 
         const amountCents = Math.round(price * 100);
+
         const reference =
           "FILEORA_" +
           crypto.randomUUID().replace(/-/g, "");
@@ -279,9 +444,9 @@ export default {
         }, 200, headers);
       }
 
-      // ------------------------------------------------
+      // ==================================================
       // VERIFY PAYMENT
-      // ------------------------------------------------
+      // ==================================================
 
       if (
         url.pathname === "/api/payments/verify" &&
@@ -291,7 +456,10 @@ export default {
         const reference = cleanId(body.reference);
 
         if (!reference) {
-          throw new HttpError("Reference required.", 400);
+          throw new HttpError(
+            "Reference required.",
+            400
+          );
         }
 
         const payment = await firebaseGet(
@@ -303,7 +471,10 @@ export default {
           !payment ||
           payment.buyerUid !== user.uid
         ) {
-          throw new HttpError("Payment not found.", 404);
+          throw new HttpError(
+            "Payment not found.",
+            404
+          );
         }
 
         const result = await completePayment(
@@ -319,19 +490,28 @@ export default {
         }, 200, headers);
       }
 
-      // ------------------------------------------------
-      // AUTHORIZE DOWNLOAD
-      // ------------------------------------------------
+      // ==================================================
+      // AUTHORIZE ONE DOWNLOADABLE FILE
+      // ==================================================
 
       if (
         url.pathname === "/api/downloads/authorize" &&
         method === "POST"
       ) {
         const body = await readBody(request);
-        const productId = cleanId(body.productId);
 
-        if (!productId) {
-          throw new HttpError("Product ID required.", 400);
+        const productId = cleanId(body.productId);
+        const fileIndex = Number(body.fileIndex);
+
+        if (
+          !productId ||
+          !Number.isInteger(fileIndex) ||
+          fileIndex < 0
+        ) {
+          throw new HttpError(
+            "Product ID and valid file index are required.",
+            400
+          );
         }
 
         const product = await firebaseGet(
@@ -340,13 +520,26 @@ export default {
         );
 
         if (!product) {
-          throw new HttpError("Product not found.", 404);
+          throw new HttpError(
+            "Product not found.",
+            404
+          );
+        }
+
+        if (product.sellerUid === user.uid) {
+          throw new HttpError(
+            "You cannot download your own product.",
+            403
+          );
         }
 
         const price = Number(product.price);
 
         if (!Number.isFinite(price) || price < 0) {
-          throw new HttpError("Invalid product price.", 400);
+          throw new HttpError(
+            "Invalid product price.",
+            400
+          );
         }
 
         let purchase = null;
@@ -359,50 +552,209 @@ export default {
 
           if (!purchase || purchase.status !== "paid") {
             throw new HttpError(
-              "Purchase required before downloading.",
+              "Payment is required before downloading.",
               403
             );
           }
         }
 
-        if (!product.fileUrl) {
+        if (
+          !Array.isArray(product.files) ||
+          !product.files.length
+        ) {
           throw new HttpError(
-            "Download file unavailable.",
+            "This product has no secure downloadable files. The seller must upload its files again.",
             404
           );
         }
 
-        const downloadRecord = {
+        const selectedFile = product.files[fileIndex];
+
+        if (
+          !selectedFile ||
+          !selectedFile.assetId ||
+          selectedFile.resourceType !== "raw" ||
+          selectedFile.deliveryType !== "authenticated" ||
+          selectedFile.ownerUid !== product.sellerUid
+        ) {
+          throw new HttpError(
+            "This file is unavailable or has not been securely uploaded.",
+            404
+          );
+        }
+
+        if (
+          !env.CLOUDINARY_API_KEY ||
+          !env.CLOUDINARY_API_SECRET
+        ) {
+          throw new HttpError(
+            "Cloudinary credentials are missing.",
+            503
+          );
+        }
+
+        const expiresAt =
+          Math.floor(Date.now() / 1000) +
+          CONFIG.DOWNLOAD_LINK_SECONDS;
+
+        const downloadUrl = await cloudinaryAssetDownloadUrl(
+          env,
+          selectedFile,
+          expiresAt
+        );
+
+        const filePath =
+          "downloads/" + user.uid + "/" +
+          productId + "/files/" + fileIndex;
+
+        const previous = await firebaseGet(env, filePath);
+
+        await firebasePut(env, filePath, {
           buyerUid: user.uid,
           productId: productId,
-          status: "authorized",
+          fileIndex: fileIndex,
+          fileName: selectedFile.fileName || "Download",
+          status:
+            previous && previous.status === "completed"
+              ? "completed"
+              : "authorized",
           authorizedAt: Date.now(),
+          expiresAt: expiresAt,
           purchaseReference:
             purchase ? purchase.reference : null
-        };
+        });
 
-        await firebasePut(
+        await firebasePatch(
           env,
           "downloads/" + user.uid + "/" + productId,
-          downloadRecord
+          {
+            buyerUid: user.uid,
+            productId: productId,
+            status: "authorized",
+            authorizedAt: Date.now()
+          }
         );
 
         return response({
           success: true,
-          downloadUrl: product.fileUrl,
+          downloadUrl: downloadUrl,
+          fileName: selectedFile.fileName || "Download",
+          expiresAt: expiresAt,
           message: "Download authorized."
         }, 200, headers);
       }
 
-      // ------------------------------------------------
+      // ==================================================
+      // RECORD DOWNLOAD COMPLETION
+      // ==================================================
+
+      if (
+        url.pathname === "/api/downloads/complete" &&
+        method === "POST"
+      ) {
+        const body = await readBody(request);
+
+        const productId = cleanId(body.productId);
+        const fileIndex = Number(body.fileIndex);
+
+        if (
+          !productId ||
+          !Number.isInteger(fileIndex) ||
+          fileIndex < 0
+        ) {
+          throw new HttpError(
+            "Invalid download details.",
+            400
+          );
+        }
+
+        const filePath =
+          "downloads/" + user.uid + "/" +
+          productId + "/files/" + fileIndex;
+
+        const download = await firebaseGet(env, filePath);
+
+        if (!download) {
+          throw new HttpError(
+            "Download authorization not found.",
+            404
+          );
+        }
+
+        if (download.status === "completed") {
+          return response({
+            success: true,
+            message: "Download already recorded."
+          }, 200, headers);
+        }
+
+        if (
+          download.status !== "authorized" ||
+          Number(download.expiresAt || 0) <
+            Math.floor(Date.now() / 1000)
+        ) {
+          throw new HttpError(
+            "Download authorization expired. Request a new download.",
+            403
+          );
+        }
+
+        const product = await firebaseGet(
+          env,
+          "products/" + productId
+        );
+
+        if (!product) {
+          throw new HttpError(
+            "Product not found.",
+            404
+          );
+        }
+
+        if (Number(product.price) > 0) {
+          const purchase = await firebaseGet(
+            env,
+            "purchases/" + user.uid + "/" + productId
+          );
+
+          if (!purchase || purchase.status !== "paid") {
+            throw new HttpError(
+              "Paid purchase could not be verified.",
+              403
+            );
+          }
+        }
+
+        await firebasePatch(env, filePath, {
+          status: "completed",
+          completedAt: Date.now()
+        });
+
+        await firebasePatch(
+          env,
+          "downloads/" + user.uid + "/" + productId,
+          {
+            status: "completed",
+            completedAt: Date.now()
+          }
+        );
+
+        return response({
+          success: true,
+          message: "Download completion recorded."
+        }, 200, headers);
+      }
+
+      // ==================================================
       // SUBMIT REVIEW
-      // ------------------------------------------------
+      // ==================================================
 
       if (
         url.pathname === "/api/reviews" &&
         method === "POST"
       ) {
         const body = await readBody(request);
+
         const productId = cleanId(body.productId);
         const rating = Number(body.rating);
         const comment = String(
@@ -429,7 +781,10 @@ export default {
         );
 
         if (!product) {
-          throw new HttpError("Product not found.", 404);
+          throw new HttpError(
+            "Product not found.",
+            404
+          );
         }
 
         const purchase = await firebaseGet(
@@ -442,17 +797,28 @@ export default {
           "downloads/" + user.uid + "/" + productId
         );
 
+        const fileRecords =
+          download && download.files
+            ? Object.values(download.files)
+            : [];
+
+        const hasCompletedDownload =
+          fileRecords.some(function(file) {
+            return file && file.status === "completed";
+          });
+
+        const isPaid = Number(product.price) > 0;
+
         const eligible =
-          (purchase && purchase.status === "paid") ||
+          hasCompletedDownload &&
           (
-            Number(product.price) === 0 &&
-            download &&
-            download.status === "authorized"
+            !isPaid ||
+            (purchase && purchase.status === "paid")
           );
 
         if (!eligible) {
           throw new HttpError(
-            "Download or purchase this product before reviewing.",
+            "Complete at least one product download before reviewing.",
             403
           );
         }
@@ -486,8 +852,7 @@ export default {
           rating: rating,
           comment: comment,
           createdAt: Date.now(),
-          verifiedPurchase:
-            !!(purchase && purchase.status === "paid")
+          verifiedPurchase: isPaid
         };
 
         await firebasePut(
@@ -502,9 +867,9 @@ export default {
         }, 201, headers);
       }
 
-      // ------------------------------------------------
+      // ==================================================
       // SELLER EARNINGS
-      // ------------------------------------------------
+      // ==================================================
 
       if (
         url.pathname === "/api/seller/earnings" &&
@@ -533,9 +898,9 @@ export default {
         }, 200, headers);
       }
 
-      // ------------------------------------------------
+      // ==================================================
       // REQUEST WITHDRAWAL
-      // ------------------------------------------------
+      // ==================================================
 
       if (
         url.pathname === "/api/withdrawals" &&
@@ -582,8 +947,7 @@ export default {
 
         const requestId = crypto.randomUUID();
 
-        // Reserve the balance atomically.
-        const reserved = await updateWalletOnce(
+        await updateWalletOnce(
           env,
           user.uid,
           "withdraw_reserve_" + requestId,
@@ -617,7 +981,6 @@ export default {
             withdrawal
           );
         } catch (error) {
-          // Release reserved money if record creation fails.
           await updateWalletOnce(
             env,
             user.uid,
@@ -642,9 +1005,9 @@ export default {
         }, 201, headers);
       }
 
-      // ------------------------------------------------
+      // ==================================================
       // ADMIN WITHDRAWAL MANAGEMENT
-      // ------------------------------------------------
+      // ==================================================
 
       if (
         url.pathname === "/api/admin/withdrawal" &&
@@ -716,7 +1079,6 @@ export default {
             );
           }
 
-          // Return reserved funds exactly once.
           await updateWalletOnce(
             env,
             sellerUid,
@@ -748,7 +1110,6 @@ export default {
             );
           }
 
-          // Deduct reserved funds exactly once.
           await updateWalletOnce(
             env,
             sellerUid,
@@ -822,7 +1183,10 @@ async function readBody(request) {
   const text = await request.text();
 
   if (text.length > CONFIG.MAX_BODY_SIZE) {
-    throw new HttpError("Request too large.", 413);
+    throw new HttpError(
+      "Request too large.",
+      413
+    );
   }
 
   try {
@@ -838,7 +1202,10 @@ async function readBody(request) {
 
     return value;
   } catch (error) {
-    throw new HttpError("Invalid JSON request.", 400);
+    throw new HttpError(
+      "Invalid JSON request.",
+      400
+    );
   }
 }
 
@@ -850,6 +1217,21 @@ function cleanId(value) {
   }
 
   return id;
+}
+
+function safeFileName(value) {
+  let name = String(value || "fileora-download")
+    .split(/[\/\\]/)
+    .pop()
+    .replace(/[\r\n"]/g, "_")
+    .replace(/[^\w.\- ()]/g, "_")
+    .trim();
+
+  if (!name) {
+    name = "fileora-download";
+  }
+
+  return name.slice(0, 150);
 }
 
 // ====================================================
@@ -929,6 +1311,76 @@ async function requireAdmin(user) {
       403
     );
   }
+}
+
+// ====================================================
+// CLOUDINARY SIGNATURE
+// ====================================================
+
+async function sha1Hex(value) {
+  const digest = await crypto.subtle.digest(
+    "SHA-1",
+    new TextEncoder().encode(value)
+  );
+
+  return Array.from(
+    new Uint8Array(digest)
+  ).map(function(b) {
+    return b.toString(16).padStart(2, "0");
+  }).join("");
+}
+
+async function cloudinarySignature(parameters, secret) {
+  const signingString = Object.keys(parameters)
+    .filter(function(key) {
+      return parameters[key] !== undefined &&
+        parameters[key] !== null &&
+        parameters[key] !== "";
+    })
+    .sort()
+    .map(function(key) {
+      return key + "=" + parameters[key];
+    })
+    .join("&") + secret;
+
+  return await sha1Hex(signingString);
+}
+
+// Generate signed, expiring download URL using asset ID.
+async function cloudinaryAssetDownloadUrl(
+  env,
+  file,
+  expiresAt
+) {
+  const timestamp = Math.floor(Date.now() / 1000);
+
+  const parameters = {
+    asset_id: String(file.assetId),
+    attachment: "true",
+    expires_at: String(expiresAt),
+    timestamp: String(timestamp)
+  };
+
+  const signature = await cloudinarySignature(
+    parameters,
+    env.CLOUDINARY_API_SECRET
+  );
+
+  const query = new URLSearchParams({
+    asset_id: String(file.assetId),
+    attachment: "true",
+    expires_at: String(expiresAt),
+    timestamp: String(timestamp),
+    api_key: env.CLOUDINARY_API_KEY,
+    signature: signature
+  });
+
+  return (
+    "https://api.cloudinary.com/v1_1/" +
+    CONFIG.CLOUDINARY_CLOUD +
+    "/asset/download?" +
+    query.toString()
+  );
 }
 
 // ====================================================
@@ -1151,7 +1603,10 @@ async function firebasePatch(env, path, value) {
   );
 }
 
-// Get a Firebase value and its ETag for safe updates.
+// ====================================================
+// FIREBASE ETAG / CONDITIONAL PUT
+// ====================================================
+
 async function firebaseGetWithEtag(env, path) {
   const token = await getFirebaseAccessToken(env);
 
@@ -1178,7 +1633,6 @@ async function firebaseGetWithEtag(env, path) {
   };
 }
 
-// Conditional PUT: returns false if another update won.
 async function firebaseConditionalPut(
   env,
   path,
@@ -1249,7 +1703,9 @@ async function updateWalletOnce(
       wallet.availableCents < 0 ||
       wallet.reservedCents < 0
     ) {
-      throw new Error("Invalid seller wallet balance.");
+      throw new Error(
+        "Invalid seller wallet balance."
+      );
     }
 
     if (!wallet.processedOperations) {
@@ -1436,7 +1892,9 @@ async function completePayment(env, reference) {
     !Number.isSafeInteger(amountCents) ||
     amountCents <= 0
   ) {
-    throw new Error("Invalid payment amount.");
+    throw new Error(
+      "Invalid payment amount."
+    );
   }
 
   const commissionCents = Math.round(
@@ -1449,7 +1907,7 @@ async function completePayment(env, reference) {
 
   const now = Date.now();
 
-  // Credit the seller wallet exactly once.
+  // Credit seller wallet exactly once.
   await updateWalletOnce(
     env,
     payment.sellerUid,
@@ -1470,7 +1928,6 @@ async function completePayment(env, reference) {
     paidAt: now
   };
 
-  // Record purchase.
   await firebasePut(
     env,
     "purchases/" +
@@ -1479,7 +1936,6 @@ async function completePayment(env, reference) {
     purchase
   );
 
-  // Record seller earnings.
   await firebasePut(
     env,
     "sellerEarnings/" +
@@ -1496,7 +1952,6 @@ async function completePayment(env, reference) {
     }
   );
 
-  // Keep a separate credit ledger entry.
   await firebasePut(
     env,
     "sellerWalletCredits/" +
