@@ -32,8 +32,6 @@ class HttpError extends Error {
 
 // ====================================================
 // PAYSTACK CONFIGURATION
-// Paystack is required ONLY for payment routes.
-// Free uploads and downloads do not require it.
 // ====================================================
 
 function requirePaystack(env) {
@@ -47,6 +45,10 @@ function requirePaystack(env) {
     );
   }
 }
+
+// ====================================================
+// MAIN WORKER
+// ====================================================
 
 export default {
   async fetch(request, env) {
@@ -68,11 +70,6 @@ export default {
     }
 
     try {
-      // ==================================================
-      // FIREBASE CONFIGURATION
-      // PAYSTACK IS NO LONGER A GLOBAL REQUIREMENT.
-      // ==================================================
-
       if (
         !env.FIREBASE_SERVICE_ACCOUNT ||
         !env.FIREBASE_DATABASE_URL ||
@@ -84,9 +81,7 @@ export default {
         );
       }
 
-      // ==================================================
       // PUBLIC HEALTH
-      // ==================================================
 
       if (url.pathname === "/" && method === "GET") {
         return response({
@@ -107,9 +102,7 @@ export default {
         }, 200, headers);
       }
 
-      // ==================================================
       // PAYSTACK WEBHOOK
-      // ==================================================
 
       if (
         url.pathname === "/paystack/webhook" &&
@@ -118,7 +111,6 @@ export default {
         requirePaystack(env);
 
         const raw = await request.text();
-
         const signature =
           request.headers.get("x-paystack-signature");
 
@@ -162,9 +154,7 @@ export default {
         }, 200, headers);
       }
 
-      // ==================================================
       // PAYSTACK CALLBACK
-      // ==================================================
 
       if (
         url.pathname === "/payment/callback" &&
@@ -196,18 +186,11 @@ export default {
         }, 200, headers);
       }
 
-      // ==================================================
       // FIREBASE AUTHENTICATION
-      // ==================================================
 
-      const user = await authenticate(
-        request,
-        env
-      );
+      const user = await authenticate(request, env);
 
-      // ==================================================
       // CURRENT USER
-      // ==================================================
 
       if (
         url.pathname === "/api/me" &&
@@ -220,9 +203,7 @@ export default {
         }, 200, headers);
       }
 
-      // ==================================================
       // SECURE CLOUDINARY FILE UPLOAD
-      // ==================================================
 
       if (
         url.pathname === "/api/files/upload" &&
@@ -310,36 +291,12 @@ export default {
 
         const uploadForm = new FormData();
 
-        uploadForm.append(
-          "file",
-          file,
-          safeName
-        );
-
-        uploadForm.append(
-          "public_id",
-          publicId
-        );
-
-        uploadForm.append(
-          "timestamp",
-          String(timestamp)
-        );
-
-        uploadForm.append(
-          "type",
-          "authenticated"
-        );
-
-        uploadForm.append(
-          "api_key",
-          env.CLOUDINARY_API_KEY
-        );
-
-        uploadForm.append(
-          "signature",
-          signature
-        );
+        uploadForm.append("file", file, safeName);
+        uploadForm.append("public_id", publicId);
+        uploadForm.append("timestamp", String(timestamp));
+        uploadForm.append("type", "authenticated");
+        uploadForm.append("api_key", env.CLOUDINARY_API_KEY);
+        uploadForm.append("signature", signature);
 
         const cloudinaryResponse = await fetch(
           "https://api.cloudinary.com/v1_1/" +
@@ -384,9 +341,7 @@ export default {
         }, 200, headers);
       }
 
-      // ==================================================
       // INITIALIZE PAYMENT
-      // ==================================================
 
       if (
         url.pathname === "/api/payments/initialize" &&
@@ -395,7 +350,6 @@ export default {
         requirePaystack(env);
 
         const body = await readBody(request);
-
         const productId = cleanId(body.productId);
 
         if (!productId) {
@@ -446,9 +400,7 @@ export default {
           );
         }
 
-        const amountCents = Math.round(
-          price * 100
-        );
+        const amountCents = Math.round(price * 100);
 
         const reference =
           "FILEORA_" +
@@ -536,9 +488,7 @@ export default {
         }, 200, headers);
       }
 
-      // ==================================================
       // VERIFY PAYMENT
-      // ==================================================
 
       if (
         url.pathname === "/api/payments/verify" &&
@@ -547,7 +497,6 @@ export default {
         requirePaystack(env);
 
         const body = await readBody(request);
-
         const reference = cleanId(body.reference);
 
         if (!reference) {
@@ -585,9 +534,7 @@ export default {
         }, 200, headers);
       }
 
-      // ==================================================
       // SECURE FILE DOWNLOAD
-      // ==================================================
 
       if (
         url.pathname === "/api/downloads/file" &&
@@ -678,8 +625,7 @@ export default {
           );
         }
 
-        const selectedFile =
-          product.files[fileIndex];
+        const selectedFile = product.files[fileIndex];
 
         if (
           !selectedFile ||
@@ -908,30 +854,16 @@ export default {
           "no-store, no-cache, must-revalidate"
         );
 
-        downloadHeaders.set(
-          "Pragma",
-          "no-cache"
-        );
-
-        downloadHeaders.set(
-          "X-Content-Type-Options",
-          "nosniff"
-        );
-
-        downloadHeaders.set(
-          "Access-Control-Allow-Origin",
-          "*"
-        );
-
+        downloadHeaders.set("Pragma", "no-cache");
+        downloadHeaders.set("X-Content-Type-Options", "nosniff");
+        downloadHeaders.set("Access-Control-Allow-Origin", "*");
         downloadHeaders.set(
           "Access-Control-Allow-Headers",
           "Authorization, Content-Type"
         );
 
         const contentLength =
-          cloudinaryResponse.headers.get(
-            "Content-Length"
-          );
+          cloudinaryResponse.headers.get("Content-Length");
 
         if (contentLength) {
           downloadHeaders.set(
@@ -947,7 +879,118 @@ export default {
       }
 
       // ==================================================
+      // GET REVIEWS
+      // GET /api/reviews?productId=PRODUCT_ID
+      // ==================================================
+
+      if (
+        url.pathname === "/api/reviews" &&
+        method === "GET"
+      ) {
+        const productId = cleanId(
+          url.searchParams.get("productId")
+        );
+
+        if (!productId) {
+          throw new HttpError(
+            "Product ID is required.",
+            400
+          );
+        }
+
+        const product = await firebaseGet(
+          env,
+          "products/" + productId
+        );
+
+        if (!product) {
+          throw new HttpError(
+            "Product not found.",
+            404
+          );
+        }
+
+        const storedReviews = await firebaseGet(
+          env,
+          "reviews/" + productId
+        );
+
+        const reviews = [];
+        let totalRating = 0;
+        let reviewCount = 0;
+        let myReview = null;
+
+        if (
+          storedReviews &&
+          typeof storedReviews === "object"
+        ) {
+          Object.keys(storedReviews).forEach(
+            function(uid) {
+              const item = storedReviews[uid];
+
+              if (
+                !item ||
+                typeof item !== "object"
+              ) {
+                return;
+              }
+
+              const rating = Number(item.rating);
+
+              if (
+                !Number.isInteger(rating) ||
+                rating < 1 ||
+                rating > 5
+              ) {
+                return;
+              }
+
+              const review = {
+                buyerUid: uid,
+                name: String(item.name || "Buyer").slice(0, 80),
+                rating: rating,
+                comment: String(item.comment || "").slice(0, 2000),
+                createdAt: Number(item.createdAt || 0),
+                verifiedPurchase:
+                  item.verifiedPurchase === true
+              };
+
+              reviews.push(review);
+              totalRating += rating;
+              reviewCount++;
+
+              if (uid === user.uid) {
+                myReview = review;
+              }
+            }
+          );
+        }
+
+        reviews.sort(function(a, b) {
+          return b.createdAt - a.createdAt;
+        });
+
+        const averageRating =
+          reviewCount > 0
+            ? Math.round(
+                (totalRating / reviewCount) * 100
+              ) / 100
+            : 0;
+
+        return response({
+          success: true,
+          productId: productId,
+          reviews: reviews,
+          reviewCount: reviewCount,
+          averageRating: averageRating,
+          hasReviewed: myReview !== null,
+          myReview: myReview
+        }, 200, headers);
+      }
+
+      // ==================================================
       // SUBMIT REVIEW
+      // POST /api/reviews
       // ==================================================
 
       if (
@@ -958,7 +1001,6 @@ export default {
 
         const productId = cleanId(body.productId);
         const rating = Number(body.rating);
-
         const comment = String(
           body.comment || ""
         ).trim();
@@ -989,45 +1031,67 @@ export default {
           );
         }
 
-        const purchase = await firebaseGet(
-          env,
-          "purchases/" +
-          user.uid + "/" +
-          productId
-        );
+        // A paid product requires a confirmed purchase.
+        const isPaid = Number(product.price) > 0;
 
-        const download = await firebaseGet(
-          env,
-          "downloads/" +
-          user.uid + "/" +
-          productId
-        );
-
-        const fileRecords =
-          download && download.files
-            ? Object.values(download.files)
-            : [];
-
-        const hasCompletedDownload =
-          fileRecords.some(function(file) {
-            return file &&
-              file.status === "completed";
-          });
-
-        const isPaid =
-          Number(product.price) > 0;
-
-        const eligible =
-          hasCompletedDownload &&
-          (
-            !isPaid ||
-            (
-              purchase &&
-              purchase.status === "paid"
-            )
+        if (isPaid) {
+          const purchase = await firebaseGet(
+            env,
+            "purchases/" +
+            user.uid + "/" +
+            productId
           );
 
-        if (!eligible) {
+          if (
+            !purchase ||
+            purchase.status !== "paid"
+          ) {
+            throw new HttpError(
+              "A completed purchase is required before reviewing this product.",
+              403
+            );
+          }
+        }
+
+        // IMPORTANT:
+        // The download endpoint stores file records at:
+        // downloads/{uid}/{productId}/files/{fileIndex}
+        //
+        // It does NOT store them inside a nested files
+        // object at the parent download record.
+        //
+        // Check each actual file record.
+
+        const productFiles = Array.isArray(product.files)
+          ? product.files
+          : [];
+
+        let hasCompletedDownload = false;
+
+        for (
+          let i = 0;
+          i < productFiles.length;
+          i++
+        ) {
+          const fileRecord = await firebaseGet(
+            env,
+            "downloads/" +
+            user.uid + "/" +
+            productId +
+            "/files/" +
+            i
+          );
+
+          if (
+            fileRecord &&
+            fileRecord.status === "completed"
+          ) {
+            hasCompletedDownload = true;
+            break;
+          }
+        }
+
+        if (!hasCompletedDownload) {
           throw new HttpError(
             "Complete at least one product download before reviewing.",
             403
@@ -1076,13 +1140,12 @@ export default {
 
         return response({
           success: true,
-          message: "Review submitted."
+          message: "Review submitted.",
+          review: review
         }, 201, headers);
       }
 
-      // ==================================================
       // SELLER EARNINGS
-      // ==================================================
 
       if (
         url.pathname === "/api/seller/earnings" &&
@@ -1111,16 +1174,13 @@ export default {
         }, 200, headers);
       }
 
-      // ==================================================
       // REQUEST WITHDRAWAL
-      // ==================================================
 
       if (
         url.pathname === "/api/withdrawals" &&
         method === "POST"
       ) {
         const body = await readBody(request);
-
         const amount = Number(body.amount);
 
         if (
@@ -1133,9 +1193,7 @@ export default {
           );
         }
 
-        const amountCents = Math.round(
-          amount * 100
-        );
+        const amountCents = Math.round(amount * 100);
 
         if (
           amountCents <
@@ -1227,9 +1285,7 @@ export default {
         }, 201, headers);
       }
 
-      // ==================================================
       // ADMIN WITHDRAWAL MANAGEMENT
-      // ==================================================
 
       if (
         url.pathname === "/api/admin/withdrawal" &&
@@ -1380,10 +1436,6 @@ export default {
         }, 200, headers);
       }
 
-      // ==================================================
-      // UNKNOWN ROUTE
-      // ==================================================
-
       return response({
         success: false,
         error: "Endpoint not found."
@@ -1508,11 +1560,7 @@ async function restoreDownloadStatus(
     update.completedAt = previous.completedAt;
   }
 
-  await firebasePatch(
-    env,
-    filePath,
-    update
-  );
+  await firebasePatch(env, filePath, update);
 
   await firebasePatch(
     env,
@@ -1539,9 +1587,7 @@ async function authenticate(request, env) {
     );
   }
 
-  const idToken = authorization
-    .substring(7)
-    .trim();
+  const idToken = authorization.substring(7).trim();
 
   if (
     !idToken ||
@@ -1628,10 +1674,7 @@ async function sha1Hex(value) {
   }).join("");
 }
 
-async function cloudinarySignature(
-  parameters,
-  secret
-) {
+async function cloudinarySignature(parameters, secret) {
   const signingString = Object.keys(parameters)
     .filter(function(key) {
       return parameters[key] !== undefined &&
@@ -1656,9 +1699,7 @@ async function cloudinaryAssetDownloadUrl(
   file,
   expiresAt
 ) {
-  const timestamp = Math.floor(
-    Date.now() / 1000
-  );
+  const timestamp = Math.floor(Date.now() / 1000);
 
   const parameters = {
     asset_id: String(file.assetId),
@@ -1704,9 +1745,7 @@ async function getFirebaseAccessToken(env) {
   let service;
 
   try {
-    service = JSON.parse(
-      env.FIREBASE_SERVICE_ACCOUNT
-    );
+    service = JSON.parse(env.FIREBASE_SERVICE_ACCOUNT);
   } catch (error) {
     throw new Error(
       "Invalid Firebase service account JSON."
@@ -1723,9 +1762,7 @@ async function getFirebaseAccessToken(env) {
     );
   }
 
-  const now = Math.floor(
-    Date.now() / 1000
-  );
+  const now = Math.floor(Date.now() / 1000);
 
   const header = base64url(
     JSON.stringify({
@@ -1779,9 +1816,7 @@ async function getFirebaseAccessToken(env) {
 
   const jwt =
     unsigned + "." +
-    base64urlBytes(
-      new Uint8Array(signature)
-    );
+    base64urlBytes(new Uint8Array(signature));
 
   const tokenResponse = await fetch(
     "https://oauth2.googleapis.com/token",
@@ -1852,11 +1887,9 @@ async function firebaseRequest(
   };
 
   if (extraHeaders) {
-    Object.keys(extraHeaders).forEach(
-      function(key) {
-        headers[key] = extraHeaders[key];
-      }
-    );
+    Object.keys(extraHeaders).forEach(function(key) {
+      headers[key] = extraHeaders[key];
+    });
   }
 
   const result = await fetch(
@@ -1887,35 +1920,19 @@ async function firebaseRequest(
 
   const text = await result.text();
 
-  return text
-    ? JSON.parse(text)
-    : null;
+  return text ? JSON.parse(text) : null;
 }
 
 async function firebaseGet(env, path) {
-  return await firebaseRequest(
-    env,
-    path,
-    "GET"
-  );
+  return await firebaseRequest(env, path, "GET");
 }
 
 async function firebasePut(env, path, value) {
-  return await firebaseRequest(
-    env,
-    path,
-    "PUT",
-    value
-  );
+  return await firebaseRequest(env, path, "PUT", value);
 }
 
 async function firebasePatch(env, path, value) {
-  return await firebaseRequest(
-    env,
-    path,
-    "PATCH",
-    value
-  );
+  return await firebaseRequest(env, path, "PATCH", value);
 }
 
 // ====================================================
@@ -1994,11 +2011,7 @@ async function updateWalletOnce(
 ) {
   const path = "sellerWallets/" + uid;
 
-  for (
-    let attempt = 0;
-    attempt < 8;
-    attempt++
-  ) {
+  for (let attempt = 0; attempt < 8; attempt++) {
     const current = await firebaseGetWithEtag(
       env,
       path
@@ -2031,9 +2044,7 @@ async function updateWalletOnce(
       wallet.processedOperations = {};
     }
 
-    if (
-      wallet.processedOperations[operationId]
-    ) {
+    if (wallet.processedOperations[operationId]) {
       return false;
     }
 
@@ -2050,8 +2061,7 @@ async function updateWalletOnce(
       );
     }
 
-    wallet.processedOperations[operationId] =
-      Date.now();
+    wallet.processedOperations[operationId] = Date.now();
 
     const saved = await firebaseConditionalPut(
       env,
@@ -2100,9 +2110,7 @@ async function verifyPaystackSignature(
     new TextEncoder().encode(raw)
   );
 
-  const expected = toHex(
-    new Uint8Array(signed)
-  );
+  const expected = toHex(new Uint8Array(signed));
 
   return timingSafeEqual(
     expected.toLowerCase(),
@@ -2118,8 +2126,7 @@ function timingSafeEqual(a, b) {
   let difference = 0;
 
   for (let i = 0; i < a.length; i++) {
-    difference |=
-      a.charCodeAt(i) ^ b.charCodeAt(i);
+    difference |= a.charCodeAt(i) ^ b.charCodeAt(i);
   }
 
   return difference === 0;
@@ -2210,9 +2217,7 @@ async function completePayment(env, reference) {
     );
   }
 
-  const amountCents = Number(
-    payment.amountCents
-  );
+  const amountCents = Number(payment.amountCents);
 
   if (
     !Number.isSafeInteger(amountCents) ||
@@ -2224,8 +2229,7 @@ async function completePayment(env, reference) {
   }
 
   const commissionCents = Math.round(
-    amountCents *
-    CONFIG.COMMISSION_PERCENT / 100
+    amountCents * CONFIG.COMMISSION_PERCENT / 100
   );
 
   const sellerCents =
@@ -2308,9 +2312,7 @@ async function completePayment(env, reference) {
 // ====================================================
 
 function base64url(value) {
-  return btoa(
-    unescape(encodeURIComponent(value))
-  )
+  return btoa(unescape(encodeURIComponent(value)))
     .replace(/\+/g, "-")
     .replace(/\//g, "_")
     .replace(/=+$/, "");
@@ -2320,9 +2322,7 @@ function base64urlBytes(bytes) {
   let binary = "";
 
   for (let i = 0; i < bytes.length; i++) {
-    binary += String.fromCharCode(
-      bytes[i]
-    );
+    binary += String.fromCharCode(bytes[i]);
   }
 
   return btoa(binary)
