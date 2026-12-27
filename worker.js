@@ -1,13 +1,14 @@
-// ====================================================
+// ============================================================
 // FILEORA API — COMPLETE UPDATED WORKER
-// Review eligibility is based on a completed download
-// of the exact product by the authenticated buyer.
-// ====================================================
+// USD + KES checkout, separate wallets, individual withdrawals,
+// treasurer bulk payouts, Paystack M-PESA/bank recipients.
+// Review eligibility requires a completed download of the
+// exact product by the authenticated buyer.
+// ============================================================
 
 const CONFIG = {
   APP_NAME: "FILEORA",
   ADMIN_EMAIL: "brianyt945@gmail.com",
-  CURRENCY: "USD",
   COMMISSION_PERCENT: 15,
   SELLER_PERCENT: 85,
   MIN_WITHDRAWAL_CENTS: 200,
@@ -17,11 +18,15 @@ const CONFIG = {
   FIREBASE_PROJECT_ID: "fileora-7bf62",
   CLOUDINARY_CLOUD: "gantywfj",
   CLOUDINARY_FOLDER: "fileora/downloads",
-  PAYSTACK_CALLBACK: "https://fileora-api.brianyt945.workers.dev/payment/callback"
+  PAYSTACK_CALLBACK: "https://fileora-api.brianyt945.workers.dev/payment/callback",
+  FX_URL: "https://open.er-api.com/v6/latest/USD",
+  FX_MAX_AGE_MS: 24 * 60 * 60 * 1000
 };
 
 let cachedFirebaseToken = null;
 let firebaseTokenExpiry = 0;
+let cachedKesRate = null;
+let cachedKesRateAt = 0;
 
 class HttpError extends Error {
   constructor(message, status) {
@@ -32,7 +37,7 @@ class HttpError extends Error {
 
 function requirePaystack(env) {
   if (!env.PAYSTACK_SECRET_KEY || !String(env.PAYSTACK_SECRET_KEY).trim()) {
-    throw new HttpError("Paystack is not configured. Free products and uploads can still work.", 503);
+    throw new HttpError("Paystack is not configured.", 503);
   }
 }
 
@@ -55,7 +60,13 @@ export default {
       }
 
       if (url.pathname === "/" && method === "GET") {
-        return response({ success: true, app: "FILEORA API", status: "online", currency: CONFIG.CURRENCY }, 200, headers);
+        return response({
+          success: true,
+          app: "FILEORA API",
+          status: "online",
+          currencies: ["USD", "KES"],
+          withdrawalMinimum: { USD: 2, KES: "USD 2 equivalent at current exchange rate" }
+        }, 200, headers);
       }
 
       if (url.pathname === "/health" && method === "GET") {
@@ -63,6 +74,7 @@ export default {
         return response({ success: true, firebase: "connected", backend: "online" }, 200, headers);
       }
 
+      // Paystack webhook: payment and transfer events.
       if (url.pathname === "/paystack/webhook" && method === "POST") {
         requirePaystack(env);
         const raw = await request.text();
@@ -83,15 +95,18 @@ export default {
           await completePayment(env, event.data.reference);
         }
 
+        if (event.data && event.data.reference &&
+            ["transfer.success", "transfer.failed", "transfer.reversed"].includes(event.event)) {
+          await handleTransferWebhook(env, event.event, event.data);
+        }
+
         return response({ received: true }, 200, headers);
       }
 
       if (url.pathname === "/payment/callback" && method === "GET") {
         requirePaystack(env);
         const reference = cleanId(url.searchParams.get("reference"));
-
         if (!reference) throw new HttpError("Missing payment reference.", 400);
-
         const paid = await completePayment(env, reference);
 
         return response({
@@ -106,32 +121,24 @@ export default {
         return response({ success: true, uid: user.uid, email: user.email }, 200, headers);
       }
 
-      // =====================================================
-      // SELLER ORDERS — AUTHENTICATED SELLER ONLY
-      // Returns confirmed paid orders belonging to this seller.
-      // =====================================================
+      // Seller's confirmed paid orders.
       if (url.pathname === "/api/seller/orders" && method === "GET") {
         const allPayments = await firebaseGet(env, "payments");
         const orders = [];
 
         if (allPayments && typeof allPayments === "object") {
           for (const reference of Object.keys(allPayments)) {
-            const payment = allPayments[reference];
-
-            if (!payment ||
-                payment.sellerUid !== user.uid ||
-                payment.status !== "paid") {
-              continue;
-            }
+            const p = allPayments[reference];
+            if (!p || p.sellerUid !== user.uid || p.status !== "paid") continue;
 
             orders.push({
               reference,
-              productId: payment.productId || "",
-              buyerUid: payment.buyerUid || "",
-              amountCents: Number(payment.amountCents || 0),
-              currency: payment.currency || CONFIG.CURRENCY,
-              status: payment.status,
-              paidAt: Number(payment.verifiedAt || payment.createdAt || 0)
+              productId: p.productId || "",
+              buyerUid: p.buyerUid || "",
+              amountCents: Number(p.amountCents || 0),
+              currency: p.currency || "USD",
+              status: p.status,
+              paidAt: Number(p.verifiedAt || p.createdAt || 0)
             });
           }
         }
@@ -140,61 +147,44 @@ export default {
           return b.paidAt - a.paidAt;
         });
 
-        // Return the latest 100 orders.
-        const latestOrders = orders.slice(0, 100);
+        const latest = orders.slice(0, 100);
 
-        const detailedOrders = await Promise.all(
-          latestOrders.map(async function(order) {
-            let productTitle = "Product unavailable";
-            let buyerName = "Buyer";
+        const detailed = await Promise.all(latest.map(async function(order) {
+          let productTitle = "Product unavailable";
+          let buyerName = "Buyer";
 
-            try {
-              const product = await firebaseGet(
-                env,
-                "products/" + order.productId
-              );
+          try {
+            const p = await firebaseGet(env, "products/" + order.productId);
+            if (p && p.title) productTitle = String(p.title).slice(0, 150);
+          } catch (e) {}
 
-              if (product && product.title) {
-                productTitle = String(product.title).slice(0, 150);
-              }
-            } catch (e) {}
+          try {
+            const b = await firebaseGet(env, "users/" + order.buyerUid);
+            if (b && b.name) buyerName = String(b.name).slice(0, 80);
+          } catch (e) {}
 
-            try {
-              const buyer = await firebaseGet(
-                env,
-                "users/" + order.buyerUid
-              );
-
-              if (buyer && buyer.name) {
-                buyerName = String(buyer.name).slice(0, 80);
-              }
-            } catch (e) {}
-
-            return {
-              reference: order.reference,
-              productId: order.productId,
-              productTitle,
-              buyerUid: order.buyerUid,
-              buyerName,
-              amount: order.amountCents / 100,
-              currency: order.currency,
-              status: order.status,
-              paidAt: order.paidAt
-            };
-          })
-        );
+          return {
+            reference: order.reference,
+            productId: order.productId,
+            productTitle,
+            buyerUid: order.buyerUid,
+            buyerName,
+            amount: order.amountCents / 100,
+            currency: order.currency,
+            status: order.status,
+            paidAt: order.paidAt
+          };
+        }));
 
         return response({
           success: true,
-          count: detailedOrders.length,
+          count: detailed.length,
           totalOrders: orders.length,
-          orders: detailedOrders
+          orders: detailed
         }, 200, headers);
       }
 
-      // =====================================================
-      // SECURE CLOUDINARY FILE UPLOAD
-      // =====================================================
+      // Secure authenticated Cloudinary raw upload.
       if (url.pathname === "/api/files/upload" && method === "POST") {
         if (!env.CLOUDINARY_API_KEY || !env.CLOUDINARY_API_SECRET) {
           throw new HttpError("Cloudinary credentials are missing.", 503);
@@ -214,7 +204,9 @@ export default {
           throw new HttpError("Please select a downloadable file.", 400);
         }
 
-        if (file.size <= 0) throw new HttpError("The selected file is empty.", 400);
+        if (file.size <= 0) {
+          throw new HttpError("The selected file is empty.", 400);
+        }
 
         const admin = user.email === CONFIG.ADMIN_EMAIL.toLowerCase();
 
@@ -226,13 +218,13 @@ export default {
         const publicId = CONFIG.CLOUDINARY_FOLDER + "/" + crypto.randomUUID() + "_" + safeName;
         const timestamp = Math.floor(Date.now() / 1000);
 
-        const uploadParameters = {
+        const parameters = {
           public_id: publicId,
           timestamp: String(timestamp),
           type: "authenticated"
         };
 
-        const signature = await cloudinarySignature(uploadParameters, env.CLOUDINARY_API_SECRET);
+        const signature = await cloudinarySignature(parameters, env.CLOUDINARY_API_SECRET);
 
         const uploadForm = new FormData();
         uploadForm.append("file", file, safeName);
@@ -242,14 +234,14 @@ export default {
         uploadForm.append("api_key", env.CLOUDINARY_API_KEY);
         uploadForm.append("signature", signature);
 
-        const cloudinaryResponse = await fetch(
+        const cr = await fetch(
           "https://api.cloudinary.com/v1_1/" + CONFIG.CLOUDINARY_CLOUD + "/raw/upload",
           { method: "POST", body: uploadForm }
         );
 
-        const uploaded = await cloudinaryResponse.json();
+        const uploaded = await cr.json();
 
-        if (!cloudinaryResponse.ok || !uploaded.asset_id || !uploaded.public_id ||
+        if (!cr.ok || !uploaded.asset_id || !uploaded.public_id ||
             uploaded.resource_type !== "raw" || uploaded.type !== "authenticated") {
           throw new HttpError(
             uploaded.error && uploaded.error.message
@@ -275,18 +267,33 @@ export default {
         }, 200, headers);
       }
 
-      // =====================================================
-      // INITIALIZE PAYMENT
-      // No FILEORA minimum product price.
-      // USD payments are represented in cents.
-      // =====================================================
+      // Current exchange rate for display and checkout.
+      if (url.pathname === "/api/exchange-rate" && method === "GET") {
+        const rate = await getUsdKesRate();
+
+        return response({
+          success: true,
+          base: "USD",
+          quote: "KES",
+          rate,
+          source: "ExchangeRate-API",
+          fetchedAt: cachedKesRateAt
+        }, 200, headers);
+      }
+
+      // Initialize USD hosted checkout or KES M-PESA STK push.
       if (url.pathname === "/api/payments/initialize" && method === "POST") {
         requirePaystack(env);
 
         const body = await readBody(request);
         const productId = cleanId(body.productId);
+        const currency = String(body.currency || "USD").toUpperCase();
 
         if (!productId) throw new HttpError("Product ID required.", 400);
+
+        if (currency !== "USD" && currency !== "KES") {
+          throw new HttpError("Choose USD or KES.", 400);
+        }
 
         const product = await firebaseGet(env, "products/" + productId);
 
@@ -304,16 +311,24 @@ export default {
           throw new HttpError("Invalid seller or you cannot purchase your own product.", 400);
         }
 
-        const amountCents = Math.round(price * 100);
+        const usdCents = Math.round(price * 100);
 
-        if (!Number.isSafeInteger(amountCents) || amountCents < 1) {
-          throw new HttpError(
-            "The product price must be at least $0.01 for USD payments.",
-            400
-          );
+        if (!Number.isSafeInteger(usdCents) || usdCents < 1) {
+          throw new HttpError("Invalid product price.", 400);
         }
 
         const reference = "FILEORA_" + crypto.randomUUID().replace(/-/g, "");
+        let amountCents = usdCents;
+        let exchangeRate = null;
+
+        if (currency === "KES") {
+          exchangeRate = await getUsdKesRate();
+          amountCents = Math.round((usdCents / 100) * exchangeRate * 100);
+
+          if (!Number.isSafeInteger(amountCents) || amountCents < 1) {
+            throw new HttpError("KES amount could not be calculated.", 503);
+          }
+        }
 
         const pending = {
           reference,
@@ -322,320 +337,58 @@ export default {
           buyerEmail: user.email,
           sellerUid: product.sellerUid,
           amountCents,
-          currency: CONFIG.CURRENCY,
+          originalUsdCents: usdCents,
+          currency,
+          exchangeRate,
           status: "pending",
           createdAt: Date.now()
         };
 
         await firebasePut(env, "payments/" + reference, pending);
+                    },
+            async cancel() {
+              try {
+                await reader.cancel();
+              } catch (e) {}
 
-        const paystackResponse = await fetch(
-          "https://api.paystack.co/transaction/initialize",
-          {
-            method: "POST",
-            headers: {
-              "Authorization": "Bearer " + env.PAYSTACK_SECRET_KEY,
-              "Content-Type": "application/json"
-            },
-            body: JSON.stringify({
-              email: user.email,
-              amount: amountCents,
-              currency: CONFIG.CURRENCY,
-              reference,
-              callback_url: CONFIG.PAYSTACK_CALLBACK,
-              metadata: {
-                app: CONFIG.APP_NAME,
-                productId,
-                buyerUid: user.uid,
-                sellerUid: product.sellerUid
-              }
-            })
-          }
-        );
-
-        const result = await paystackResponse.json();
-
-        if (!paystackResponse.ok || !result.status || !result.data || !result.data.authorization_url) {
-          await firebasePatch(env, "payments/" + reference, {
-            status: "initialization_failed"
-          });
-
-          throw new HttpError(
-            result.message || "Paystack could not initialize payment.",
-            502
-          );
-        }
-
-        await firebasePatch(env, "payments/" + reference, {
-          accessCode: result.data.access_code
-        });
-
-        return response({
-          success: true,
-          reference,
-          authorizationUrl: result.data.authorization_url
-        }, 200, headers);
-      }
-
-      // =====================================================
-      // VERIFY PAYMENT
-      // =====================================================
-      if (url.pathname === "/api/payments/verify" && method === "POST") {
-        requirePaystack(env);
-
-        const body = await readBody(request);
-        const reference = cleanId(body.reference);
-
-        if (!reference) throw new HttpError("Reference required.", 400);
-
-        const payment = await firebaseGet(env, "payments/" + reference);
-
-        if (!payment || payment.buyerUid !== user.uid) {
-          throw new HttpError("Payment not found.", 404);
-        }
-
-        const result = await completePayment(env, reference);
-
-        return response({
-          success: result,
-          message: result ? "Payment verified." : "Payment not yet confirmed."
-        }, 200, headers);
-      }
-
-      // =====================================================
-      // SECURE FILE DOWNLOAD
-      // =====================================================
-      if (url.pathname === "/api/downloads/file" && method === "GET") {
-        const productId = cleanId(url.searchParams.get("productId"));
-        const indexText = url.searchParams.get("fileIndex");
-
-        if (!productId || !/^\d{1,4}$/.test(String(indexText || ""))) {
-          throw new HttpError("Product ID and valid file index are required.", 400);
-        }
-
-        const fileIndex = Number(indexText);
-        const product = await firebaseGet(env, "products/" + productId);
-
-        if (!product) throw new HttpError("Product not found.", 404);
-
-        if (!product.sellerUid || product.sellerUid === user.uid) {
-          throw new HttpError("You cannot download your own product.", 403);
-        }
-
-        const price = Number(product.price);
-
-        if (!Number.isFinite(price) || price < 0) {
-          throw new HttpError("Invalid product price.", 400);
-        }
-
-        let purchase = null;
-
-        if (price > 0) {
-          purchase = await firebaseGet(
-            env,
-            "purchases/" + user.uid + "/" + productId
-          );
-
-          if (!purchase || purchase.status !== "paid") {
-            throw new HttpError("Payment is required before downloading.", 403);
-          }
-        }
-
-        if (!Array.isArray(product.files) || !product.files.length || fileIndex >= product.files.length) {
-          throw new HttpError("This product has no available downloadable file.", 404);
-        }
-
-        const selectedFile = product.files[fileIndex];
-
-        if (!selectedFile || !selectedFile.assetId ||
-            selectedFile.resourceType !== "raw" ||
-            selectedFile.deliveryType !== "authenticated" ||
-            selectedFile.ownerUid !== product.sellerUid) {
-          throw new HttpError("This file is unavailable or has not been securely uploaded.", 404);
-        }
-
-        if (!env.CLOUDINARY_API_KEY || !env.CLOUDINARY_API_SECRET) {
-          throw new HttpError("Cloudinary credentials are missing.", 503);
-        }
-
-        const fileName = safeFileName(selectedFile.fileName || "fileora-download");
-        const filePath = "downloads/" + user.uid + "/" + productId + "/files/" + fileIndex;
-        const previous = await firebaseGet(env, filePath);
-        const wasPreviouslyCompleted = !!previous && previous.status === "completed";
-        const startedAt = Date.now();
-
-        await firebasePut(env, filePath, {
-          buyerUid: user.uid,
-          productId,
-          fileIndex,
-          fileName,
-          status: "streaming",
-          startedAt,
-          previousCompletedAt: wasPreviouslyCompleted ? previous.completedAt || null : null,
-          purchaseReference: purchase ? purchase.reference || null : null
-        });
-
-        await firebasePatch(env, "downloads/" + user.uid + "/" + productId, {
-          buyerUid: user.uid,
-          productId,
-          status: "streaming",
-          startedAt
-        });
-
-        const expiresAt = Math.floor(Date.now() / 1000) + CONFIG.DOWNLOAD_LINK_SECONDS;
-
-        const downloadUrl = await cloudinaryAssetDownloadUrl(
-          env,
-          selectedFile,
-          expiresAt
-        );
-
-        let cloudinaryResponse;
-
-        try {
-          cloudinaryResponse = await fetch(downloadUrl, {
-            method: "GET",
-            redirect: "follow"
-          });
-        } catch (error) {
-          await restoreDownloadStatus(
-            env,
-            filePath,
-            user.uid,
-            productId,
-            wasPreviouslyCompleted,
-            previous
-          );
-
-          throw new HttpError("Could not connect to secure file storage.", 502);
-        }
-
-        if (!cloudinaryResponse.ok || !cloudinaryResponse.body) {
-          let detail = "";
-
-          try {
-            detail = await cloudinaryResponse.text();
-          } catch (e) {}
-
-          await restoreDownloadStatus(
-            env,
-            filePath,
-            user.uid,
-            productId,
-            wasPreviouslyCompleted,
-            previous
-          );
-
-          throw new HttpError(
-            "Secure file delivery failed. " + detail.slice(0, 180),
-            502
-          );
-        }
-
-        const reader = cloudinaryResponse.body.getReader();
-
-        const stream = new ReadableStream({
-          async pull(controller) {
-            try {
-              const result = await reader.read();
-
-              if (result.done) {
-                const completedAt = Date.now();
-
-                // Individual file record is authoritative for review eligibility.
-                await firebasePatch(env, filePath, {
-                  status: "completed",
-                  completedAt
-                });
-
-                // Parent history is secondary.
-                // Failure here must not invalidate the completed file record.
-                try {
-                  await firebasePatch(
-                    env,
-                    "downloads/" + user.uid + "/" + productId,
-                    {
-                      status: "completed",
-                      completedAt
-                    }
-                  );
-                } catch (parentError) {}
-
-                controller.close();
-                return;
-              }
-
-              controller.enqueue(result.value);
-            } catch (error) {
               try {
                 await restoreDownloadStatus(
                   env,
                   filePath,
                   user.uid,
                   productId,
-                  wasPreviouslyCompleted,
+                  wasCompleted,
                   previous
                 );
               } catch (e) {}
-
-              controller.error(error);
             }
-          },
-
-          async cancel(reason) {
-            try {
-              await reader.cancel(reason);
-            } catch (e) {}
-
-            try {
-              await restoreDownloadStatus(
-                env,
-                filePath,
-                user.uid,
-                productId,
-                wasPreviouslyCompleted,
-                previous
-              );
-            } catch (e) {}
           }
         });
 
-        const downloadHeaders = new Headers();
-
-        downloadHeaders.set("Content-Type", "application/octet-stream");
-        downloadHeaders.set("Content-Disposition", 'attachment; filename="' + fileName + '"');
-        downloadHeaders.set("Cache-Control", "no-store, no-cache, must-revalidate");
-        downloadHeaders.set("Pragma", "no-cache");
-        downloadHeaders.set("X-Content-Type-Options", "nosniff");
-        downloadHeaders.set("Access-Control-Allow-Origin", "*");
-        downloadHeaders.set("Access-Control-Allow-Headers", "Authorization, Content-Type");
-
-        const contentLength = cloudinaryResponse.headers.get("Content-Length");
-
-        if (contentLength) {
-          downloadHeaders.set("Content-Length", contentLength);
-        }
-
         return new Response(stream, {
           status: 200,
-          headers: downloadHeaders
+          headers: {
+            "Content-Type": cr.headers.get("Content-Type") || "application/octet-stream",
+            "Content-Disposition": "attachment; filename=\"" + fileName + "\"",
+            "Content-Length": cr.headers.get("Content-Length") || "",
+            "Cache-Control": "no-store",
+            "Access-Control-Allow-Origin": "*"
+          }
         });
       }
 
-      // =====================================================
-      // GET REVIEWS AND REVIEW ELIGIBILITY
-      // =====================================================
+      // ========================================================
+      // PRODUCT REVIEWS
+      // ========================================================
+
       if (url.pathname === "/api/reviews" && method === "GET") {
         const productId = cleanId(url.searchParams.get("productId"));
-
-        if (!productId) {
-          throw new HttpError("Product ID is required.", 400);
-        }
+        if (!productId) throw new HttpError("Product ID required.", 400);
 
         const product = await firebaseGet(env, "products/" + productId);
-
         if (!product) throw new HttpError("Product not found.", 404);
 
+        const reviews = await firebaseGet(env, "reviews/" + productId);
         const eligibility = await getReviewEligibility(
           env,
           user,
@@ -643,97 +396,51 @@ export default {
           productId
         );
 
-        const storedReviews = await firebaseGet(
-          env,
-          "reviews/" + productId
-        );
+        const list = [];
 
-        const reviews = [];
-        let totalRating = 0;
-        let reviewCount = 0;
-        let myReview = null;
+        if (reviews && typeof reviews === "object") {
+          for (const uid of Object.keys(reviews)) {
+            const r = reviews[uid];
+            if (!r || typeof r !== "object") continue;
 
-        if (storedReviews && typeof storedReviews === "object") {
-          Object.keys(storedReviews).forEach(function(uid) {
-            const item = storedReviews[uid];
-
-            if (!item || typeof item !== "object") return;
-
-            const rating = Number(item.rating);
-
-            if (!Number.isInteger(rating) || rating < 1 || rating > 5) {
-              return;
-            }
-
-            const review = {
-              buyerUid: uid,
-              name: String(item.name || "Buyer").slice(0, 80),
-              rating,
-              comment: String(item.comment || "").slice(0, 2000),
-              createdAt: Number(item.createdAt || 0),
-              verifiedPurchase: item.verifiedPurchase === true,
-              verifiedDownload: item.verifiedDownload === true
-            };
-
-            reviews.push(review);
-            totalRating += rating;
-            reviewCount++;
-
-            if (uid === user.uid) myReview = review;
-          });
+            list.push({
+              userUid: uid,
+              name: String(r.name || "Buyer").slice(0, 80),
+              rating: Number(r.rating || 0),
+              comment: String(r.comment || "").slice(0, 1000),
+              createdAt: Number(r.createdAt || 0)
+            });
+          }
         }
 
-        reviews.sort(function(a, b) {
-          const aMine = a.buyerUid === user.uid;
-          const bMine = b.buyerUid === user.uid;
-
-          if (aMine && !bMine) return -1;
-          if (!aMine && bMine) return 1;
-
+        list.sort(function(a, b) {
           return b.createdAt - a.createdAt;
         });
 
-        const averageRating = reviewCount > 0
-          ? Math.round((totalRating / reviewCount) * 100) / 100
-          : 0;
-
         return response({
           success: true,
-          productId,
-          reviews,
-          reviewCount,
-          averageRating,
-          hasReviewed: eligibility.hasReviewed,
-          myReview,
-          isSeller: eligibility.isSeller,
-          hasPaidPurchase: eligibility.hasPaidPurchase,
-          hasCompletedDownload: eligibility.hasCompletedDownload,
-          canReview: eligibility.canReview,
-          canReviewReason: eligibility.canReviewReason
+          reviews: list,
+          count: list.length,
+          eligibility
         }, 200, headers);
       }
 
-      // =====================================================
-      // SUBMIT REVIEW
-      // =====================================================
       if (url.pathname === "/api/reviews" && method === "POST") {
         const body = await readBody(request);
         const productId = cleanId(body.productId);
         const rating = Number(body.rating);
-        const comment = String(body.comment || "").trim();
+        const comment = String(body.comment || "").trim().slice(0, 1000);
 
-        if (!productId || !Number.isInteger(rating) || rating < 1 || rating > 5 ||
-            !comment || comment.length > 2000) {
-          throw new HttpError("Invalid review details.", 400);
+        if (!productId) throw new HttpError("Product ID required.", 400);
+
+        if (!Number.isInteger(rating) || rating < 1 || rating > 5) {
+          throw new HttpError("Rating must be between 1 and 5.", 400);
         }
+
+        if (!comment) throw new HttpError("Please write a review.", 400);
 
         const product = await firebaseGet(env, "products/" + productId);
-
         if (!product) throw new HttpError("Product not found.", 404);
-
-        if (!product.sellerUid) {
-          throw new HttpError("This product has no valid seller.", 400);
-        }
 
         const eligibility = await getReviewEligibility(
           env,
@@ -746,81 +453,120 @@ export default {
           throw new HttpError(eligibility.canReviewReason, 403);
         }
 
-        // Atomic create: If another request creates this review after our
-        // eligibility check, Firebase rejects this conditional write.
-        const reviewPath = "reviews/" + productId + "/" + user.uid;
-        const current = await firebaseGetWithEtag(env, reviewPath);
-
-        if (current.value) {
-          throw new HttpError("You have already reviewed this product.", 409);
-        }
-
         const profile = await firebaseGet(env, "users/" + user.uid);
-        const isPaid = Number(product.price || 0) > 0;
-
         const review = {
-          buyerUid: user.uid,
-          name: profile && profile.name
-            ? String(profile.name).slice(0, 80)
-            : "Buyer",
+          userUid: user.uid,
+          name: String(profile && (profile.name || profile.username) || "Buyer").slice(0, 80),
           rating,
           comment,
-          createdAt: Date.now(),
-          verifiedPurchase: isPaid,
-          verifiedDownload: true
+          createdAt: Date.now()
         };
 
-        const saved = await firebaseConditionalPut(
+        await firebasePut(
           env,
-          reviewPath,
-          review,
-          current.etag
+          "reviews/" + productId + "/" + user.uid,
+          review
         );
-
-        if (!saved) {
-          throw new HttpError("You have already reviewed this product. Refresh the reviews.", 409);
-        }
 
         return response({
           success: true,
           message: "Review submitted successfully.",
           review
-        }, 201, headers);
+        }, 200, headers);
       }
 
-      // =====================================================
+      // ========================================================
       // SELLER EARNINGS
-      // =====================================================
+      // ========================================================
+
       if (url.pathname === "/api/seller/earnings" && method === "GET") {
         const wallet = await firebaseGet(
           env,
           "sellerWallets/" + user.uid
         );
 
-        const available = wallet
-          ? Number(wallet.availableCents || 0)
-          : 0;
+        const earnings = await firebaseGet(
+          env,
+          "sellerEarnings/" + user.uid
+        );
 
-        const reserved = wallet
-          ? Number(wallet.reservedCents || 0)
-          : 0;
+        const withdrawalData = await firebaseGet(
+          env,
+          "withdrawals/" + user.uid
+        );
+
+        const records = [];
+
+        if (earnings && typeof earnings === "object") {
+          for (const reference of Object.keys(earnings)) {
+            const item = earnings[reference];
+            if (!item) continue;
+
+            records.push({
+              reference,
+              productId: item.productId || "",
+              gross: Number(item.grossCents || 0) / 100,
+              commission: Number(item.commissionCents || 0) / 100,
+              sellerAmount: Number(item.sellerCents || 0) / 100,
+              currency: item.currency || "USD",
+              createdAt: Number(item.createdAt || 0)
+            });
+          }
+        }
+
+        records.sort(function(a, b) {
+          return b.createdAt - a.createdAt;
+        });
+
+        const withdrawals = [];
+
+        if (withdrawalData && typeof withdrawalData === "object") {
+          for (const requestId of Object.keys(withdrawalData)) {
+            const w = withdrawalData[requestId];
+            if (!w) continue;
+
+            withdrawals.push({
+              requestId,
+              amount: Number(w.amountCents || 0) / 100,
+              currency: w.currency || "USD",
+              status: w.status || "pending",
+              method: w.method || "",
+              createdAt: Number(w.createdAt || 0),
+              updatedAt: Number(w.updatedAt || 0)
+            });
+          }
+        }
+
+        withdrawals.sort(function(a, b) {
+          return b.createdAt - a.createdAt;
+        });
 
         return response({
           success: true,
-          currency: CONFIG.CURRENCY,
-          available: available / 100,
-          reserved: reserved / 100,
-          minimumWithdrawal: CONFIG.MIN_WITHDRAWAL_CENTS / 100
+          wallet: {
+            availableUSD: Number(wallet && wallet.availableCents || 0) / 100,
+            reservedUSD: Number(wallet && wallet.reservedCents || 0) / 100,
+            availableKES: Number(wallet && wallet.availableKesCents || 0) / 100,
+            reservedKES: Number(wallet && wallet.reservedKesCents || 0) / 100
+          },
+          earnings: records,
+          withdrawals
         }, 200, headers);
       }
 
-      // =====================================================
-      // REQUEST WITHDRAWAL
-      // The $2 minimum remains ONLY for withdrawals.
-      // =====================================================
+      // ========================================================
+      // SELLER WITHDRAWALS
+      // ========================================================
+
       if (url.pathname === "/api/withdrawals" && method === "POST") {
         const body = await readBody(request);
+
+        const currency = String(body.currency || "USD").toUpperCase();
         const amount = Number(body.amount);
+
+        if (currency !== "USD" && currency !== "KES") {
+          throw new HttpError("Choose USD or KES withdrawal.", 400);
+        }
 
         if (!Number.isFinite(amount) || amount <= 0) {
           throw new HttpError("Enter a valid withdrawal amount.", 400);
@@ -828,29 +574,73 @@ export default {
 
         const amountCents = Math.round(amount * 100);
 
-        if (amountCents < CONFIG.MIN_WITHDRAWAL_CENTS) {
-          throw new HttpError("Minimum withdrawal is $2 USD.", 400);
+        if (!Number.isSafeInteger(amountCents) || amountCents <= 0) {
+          throw new HttpError("Invalid withdrawal amount.", 400);
         }
 
-        const payoutMethod = String(body.payoutMethod || "").trim();
+        let minimumCents = CONFIG.MIN_WITHDRAWAL_CENTS;
+        let exchangeRate = null;
 
-        if (!payoutMethod || payoutMethod.length > 80) {
-          throw new HttpError("Enter a valid payout method.", 400);
+        if (currency === "KES") {
+          exchangeRate = await getUsdKesRate();
+          minimumCents = Math.ceil(2 * exchangeRate * 100);
         }
 
-        const requestId = crypto.randomUUID();
+        if (amountCents < minimumCents) {
+          throw new HttpError(
+            currency === "USD"
+              ? "Minimum USD withdrawal is $2."
+              : "Minimum KES withdrawal is the equivalent of $2 at the current exchange rate.",
+            400
+          );
+        }
+
+        const recipientType = String(body.type || "").toLowerCase();
+
+        if (
+          recipientType !== "mobile_money" &&
+          recipientType !== "kepss"
+        ) {
+          throw new HttpError("Choose a valid payout method.", 400);
+        }
+
+        if (currency === "USD" && recipientType !== "kepss") {
+          throw new HttpError("USD withdrawals require a supported bank payout destination.", 400);
+        }
+
+        const recipientKey = currency + "_" + recipientType;
+
+        const recipient = await firebaseGet(
+          env,
+          "sellerPayoutRecipients/" + user.uid + "/" + recipientKey
+        );
+
+        if (!recipient || !recipient.recipientCode) {
+          throw new HttpError(
+            "Save your payout destination before requesting a withdrawal.",
+            400
+          );
+        }
+
+        if (recipient.currency !== currency || recipient.type !== recipientType) {
+          throw new HttpError("Payout destination currency does not match.", 400);
+        }
+
+        const requestId = "WD_" + crypto.randomUUID().replace(/-/g, "");
+        const fields = walletFields(currency);
 
         await updateWalletOnce(
           env,
           user.uid,
           "withdraw_reserve_" + requestId,
+          currency,
           function(wallet) {
-            if (wallet.availableCents < amountCents) {
-              throw new HttpError("Insufficient available balance.", 400);
+            if (wallet[fields.available] < amountCents) {
+              throw new HttpError("Insufficient available wallet balance.", 400);
             }
 
-            wallet.availableCents -= amountCents;
-            wallet.reservedCents += amountCents;
+            wallet[fields.available] -= amountCents;
+            wallet[fields.reserved] += amountCents;
           }
         );
 
@@ -858,10 +648,15 @@ export default {
           requestId,
           sellerUid: user.uid,
           amountCents,
-          currency: CONFIG.CURRENCY,
-          payoutMethod,
+          currency,
+          exchangeRate,
+          recipientCode: recipient.recipientCode,
+          recipientType,
+          recipientName: recipient.name || "",
+          recipientAccountMasked: maskAccount(recipient.accountNumber || ""),
           status: "pending",
-          createdAt: Date.now()
+          createdAt: Date.now(),
+          updatedAt: Date.now()
         };
 
         try {
@@ -870,88 +665,300 @@ export default {
             "withdrawals/" + user.uid + "/" + requestId,
             withdrawal
           );
-        } catch (error) {
-          await updateWalletOnce(
+        } catch (e) {
+          await releaseReservedWithdrawal(
             env,
             user.uid,
-            "withdraw_rollback_" + requestId,
-            function(wallet) {
-              wallet.reservedCents = Math.max(
-                0,
-                wallet.reservedCents - amountCents
-              );
-
-              wallet.availableCents += amountCents;
-            }
+            requestId,
+            currency,
+            amountCents,
+            "creation_failure"
           );
-
-          throw error;
+          throw e;
         }
 
         return response({
           success: true,
-          requestId,
-          status: "pending",
-          message: "Withdrawal request submitted for review."
-        }, 201, headers);
+          message: "Withdrawal request submitted successfully.",
+          withdrawal: {
+            requestId,
+            amount: amountCents / 100,
+            currency,
+            status: "pending",
+            createdAt: withdrawal.createdAt
+          }
+        }, 200, headers);
       }
 
-      // =====================================================
+      // ========================================================
       // ADMIN WITHDRAWAL MANAGEMENT
-      // =====================================================
-      if (url.pathname === "/api/admin/withdrawal" && method === "POST") {
+      // ========================================================
+
+      if (url.pathname === "/api/admin/withdrawals" && method === "GET") {
         await requireAdmin(user);
 
-        const body = await readBody(request);
-        const sellerUid = cleanId(body.sellerUid);
-        const requestId = cleanId(body.requestId);
-        const action = String(body.action || "");
+        const all = await firebaseGet(env, "withdrawals");
+        const list = [];
 
-        if (!sellerUid || !requestId ||
-            !["approve", "reject", "mark_paid"].includes(action)) {
-          throw new HttpError("Invalid admin request.", 400);
+        if (all && typeof all === "object") {
+          for (const sellerUid of Object.keys(all)) {
+            const sellerItems = all[sellerUid];
+            if (!sellerItems || typeof sellerItems !== "object") continue;
+
+            for (const requestId of Object.keys(sellerItems)) {
+              const w = sellerItems[requestId];
+              if (!w) continue;
+
+              list.push({
+                sellerUid,
+                requestId,
+                amount: Number(w.amountCents || 0) / 100,
+                currency: w.currency || "USD",
+                status: w.status || "pending",
+                recipientType: w.recipientType || "",
+                recipientName: w.recipientName || "",
+                recipientAccountMasked: w.recipientAccountMasked || "",
+                createdAt: Number(w.createdAt || 0),
+                updatedAt: Number(w.updatedAt || 0),
+                transferReference: w.transferReference || ""
+              });
+            }
+          }
         }
 
-        const path = "withdrawals/" + sellerUid + "/" + requestId;
-        const withdrawal = await firebaseGet(env, path);
+        list.sort(function(a, b) {
+          return b.createdAt - a.createdAt;
+        });
 
-        if (!withdrawal) {
-          throw new HttpError("Withdrawal not found.", 404);
-        }
+        return response({
+          success: true,
+          count: list.length,
+          withdrawals: list
+        }, 200, headers);
+      }
+                if (action === "approve") {
+            if (withdrawal.status !== "pending") {
+              throw new HttpError("Request is not pending.", 409);
+            }
 
-        const amountCents = Number(withdrawal.amountCents || 0);
-
-        if (!Number.isSafeInteger(amountCents) || amountCents <= 0) {
-          throw new HttpError("Invalid withdrawal amount.", 400);
-        }
-
-        if (action === "approve") {
-          if (withdrawal.status !== "pending") {
-            throw new HttpError("Request is not pending.", 409);
+            withdrawal.status = "approved";
+            withdrawal.approvedAt = Date.now();
           }
 
-          withdrawal.status = "approved";
-          withdrawal.approvedAt = Date.now();
+          if (action === "reject") {
+            if (withdrawal.status !== "pending" && withdrawal.status !== "approved") {
+              throw new HttpError("Only pending or approved requests can be rejected.", 409);
+            }
+
+            withdrawal.status = "rejected";
+            withdrawal.rejectedAt = Date.now();
+            withdrawal.rejectedBy = user.email || CONFIG.ADMIN_EMAIL;
+
+            await releaseReservedWithdrawal(
+              env,
+              sellerUid,
+              requestId,
+              currency,
+              amountCents
+            );
+          }
+
+          if (action === "mark_paid") {
+            if (withdrawal.status !== "approved" && withdrawal.status !== "processing") {
+              throw new HttpError("Only approved or processing requests can be marked paid.", 409);
+            }
+
+            withdrawal.status = "paid";
+            withdrawal.paidAt = Date.now();
+            withdrawal.paidBy = user.email || CONFIG.ADMIN_EMAIL;
+
+            await consumeReservedWithdrawal(
+              env,
+              sellerUid,
+              requestId,
+              currency,
+              amountCents
+            );
+          }
+
+          withdrawal.updatedAt = Date.now();
+
+          const saved = await firebaseConditionalPut(
+            env,
+            path,
+            withdrawal,
+            current.etag
+          );
+
+          if (!saved) {
+            throw new HttpError("Withdrawal changed. Refresh and try again.", 409);
+          }
+
+          return response({
+            success: true,
+            message: "Withdrawal updated successfully.",
+            withdrawal
+          }, 200, headers);
         }
 
-        if (action === "reject") {
-          if (withdrawal.status !== "pending" &&
-              withdrawal.status !== "approved") {
+        // Treasurer bulk payout: individual requests remain separate.
+        if (url.pathname === "/api/admin/withdrawals/bulk" && method === "POST") {
+          await requireAdmin(user);
+
+          const body = await readBody(request);
+          const currency = String(body.currency || "USD").toUpperCase();
+
+          if (currency !== "USD" && currency !== "KES") {
+            throw new HttpError("Choose USD or KES.", 400);
+          }
+
+          const selectedIds = Array.isArray(body.requestIds)
+            ? body.requestIds.map(cleanId).filter(Boolean)
+            : [];
+
+          const approved = await collectApprovedWithdrawals(env, currency);
+          let selected = approved;
+
+          if (selectedIds.length) {
+            const selectedSet = new Set(selectedIds);
+            selected = approved.filter(function(item) {
+              return selectedSet.has(item.requestId);
+            });
+          }
+
+          if (!selected.length) {
+            throw new HttpError("No approved withdrawal requests found.", 400);
+          }
+
+          if (selected.length > 100) {
+            throw new HttpError("A bulk payout can contain a maximum of 100 requests.", 400);
+          }
+
+          const claimed = [];
+
+          for (const item of selected) {
+            const claim = await claimWithdrawalForTransfer(
+              env,
+              item.sellerUid,
+              item.requestId,
+              currency
+            );
+
+            if (claim) {
+              claimed.push(claim);
+            }
+          }
+
+          if (!claimed.length) {
+            throw new HttpError("No approved requests could be claimed for payout.", 409);
+          }
+
+          const transfers = claimed.map(function(item) {
+            return {
+              amount: item.amountCents,
+              recipient: item.recipientCode,
+              reference: item.transferReference,
+              reason: "FILEORA seller withdrawal"
+            };
+          });
+
+          let paystackResult;
+
+          try {
+            const paystackResponse = await fetch(
+              "https://api.paystack.co/transfer/bulk",
+              {
+                method: "POST",
+                headers: {
+                  Authorization: "Bearer " + requirePaystack(env),
+                  "Content-Type": "application/json"
+                },
+                body: JSON.stringify({
+                  currency,
+                  source: "balance",
+                  transfers
+                })
+              }
+            );
+
+            paystackResult = await paystackResponse.json();
+
+            if (!paystackResponse.ok || paystackResult.status !== true) {
+              throw new Error(
+                paystackResult.message || "Paystack rejected the bulk transfer."
+              );
+            }
+          } catch (e) {
+            await resetClaimAfterRejectedBatch(env, claimed);
+
+            throw new HttpError(
+              e.message || "Bulk payout failed. Requests were returned to approved status.",
+              502
+            );
+          }
+
+          const results = [];
+
+          for (const item of claimed) {
+            const transfer = (paystackResult.data || []).find(function(t) {
+              return t.reference === item.transferReference;
+            });
+
+            const updated = Object.assign({}, item, {
+              status: "processing",
+              transferCode: transfer ? transfer.transfer_code || "" : "",
+              transferStatus: transfer ? transfer.status || "pending" : "pending",
+              submittedAt: Date.now()
+            });
+
+            await firebasePut(
+              env,
+              "withdrawals/" + item.sellerUid + "/" + item.requestId,
+              updated
+            );
+
+            results.push({
+              requestId: item.requestId,
+              sellerUid: item.sellerUid,
+              amount: item.amountCents / 100,
+              currency,
+              reference: item.transferReference,
+              status: updated.status
+            });
+          }
+
+          return response({
+            success: true,
+            currency,
+            count: results.length,
+            message: "Bulk payout submitted. Each withdrawal remains an individual request.",
+            results
+          }, 200, headers);
+        }
+
+        throw new HttpError("Route not found.", 404);
+      } catch (error) {
+        const status = error instanceof HttpError ? error.status : 500;
+
+        return response({
+          success: false,
+          error: error.message || "Internal server error."
+        }, status, headers);
+      }
+    }
+  };
+          if (action === "reject") {
+          if (withdrawal.status !== "pending" && withdrawal.status !== "approved") {
             throw new HttpError("Cannot reject this request.", 409);
           }
 
-          await updateWalletOnce(
+          await releaseReservedWithdrawal(
             env,
             sellerUid,
-            "withdraw_reject_" + requestId,
-            function(wallet) {
-              if (wallet.reservedCents < amountCents) {
-                throw new HttpError("Reserved balance is inconsistent.", 409);
-              }
-
-              wallet.reservedCents -= amountCents;
-              wallet.availableCents += amountCents;
-            }
+            requestId,
+            currency,
+            amountCents,
+            "reject"
           );
 
           withdrawal.status = "rejected";
@@ -964,17 +971,13 @@ export default {
             throw new HttpError("Approve the request before marking it paid.", 409);
           }
 
-          await updateWalletOnce(
+          await consumeReservedWithdrawal(
             env,
             sellerUid,
-            "withdraw_paid_" + requestId,
-            function(wallet) {
-              if (wallet.reservedCents < amountCents) {
-                throw new HttpError("Reserved balance is inconsistent.", 409);
-              }
-
-              wallet.reservedCents -= amountCents;
-            }
+            requestId,
+            currency,
+            amountCents,
+            "manual_paid"
           );
 
           withdrawal.status = "paid";
@@ -984,11 +987,168 @@ export default {
 
         withdrawal.updatedAt = Date.now();
 
-        await firebasePut(env, path, withdrawal);
+        const saved = await firebaseConditionalPut(
+          env,
+          path,
+          withdrawal,
+          current.etag
+        );
+
+        if (!saved) {
+          throw new HttpError(
+            "Withdrawal changed at the same time. Refresh and try again.",
+            409
+          );
+        }
+
+        return response({ success: true, withdrawal }, 200, headers);
+      }
+
+      // Treasurer bulk payout. Approved requests can be sent individually
+      // or in batches. Paystack accepts up to 100 transfers per bulk call.
+      if (url.pathname === "/api/admin/withdrawals/bulk" && method === "POST") {
+        await requireAdmin(user);
+        requirePaystack(env);
+
+        const body = await readBody(request);
+
+        const requestedIds = Array.isArray(body.requestIds)
+          ? body.requestIds.map(cleanId).filter(Boolean)
+          : [];
+
+        const selected = await collectApprovedWithdrawals(env, requestedIds);
+
+        if (!selected.length) {
+          throw new HttpError("There are no approved withdrawals ready for payout.", 400);
+        }
+
+        if (selected.length > 100) {
+          throw new HttpError("Process up to 100 approved withdrawals per bulk request.", 400);
+        }
+
+        const byCurrency = {};
+
+        selected.forEach(function(item) {
+          if (!byCurrency[item.currency]) {
+            byCurrency[item.currency] = [];
+          }
+
+          byCurrency[item.currency].push(item);
+        });
+
+        const results = [];
+        const currencies = Object.keys(byCurrency);
+
+        for (let c = 0; c < currencies.length; c++) {
+          const currency = currencies[c];
+          const group = byCurrency[currency];
+
+          // Paystack bulk transfers are one currency per API request.
+          const claimed = [];
+
+          for (let i = 0; i < group.length; i++) {
+            const item = group[i];
+            const claim = await claimWithdrawalForTransfer(env, item);
+
+            if (claim) {
+              claimed.push(claim);
+            }
+          }
+
+          if (!claimed.length) continue;
+
+          const transfers = claimed.map(function(item) {
+            return {
+              amount: item.withdrawal.amountCents,
+              reference: item.transferReference,
+              recipient: item.withdrawal.recipientCode,
+              reason: "FILEORA seller withdrawal " + item.requestId
+            };
+          });
+
+          const transferResponse = await fetch(
+            "https://api.paystack.co/transfer/bulk",
+            {
+              method: "POST",
+              headers: {
+                "Authorization": "Bearer " + env.PAYSTACK_SECRET_KEY,
+                "Content-Type": "application/json"
+              },
+              body: JSON.stringify({
+                source: "balance",
+                currency,
+                transfers
+              })
+            }
+          );
+
+          const transferResult = await transferResponse.json();
+
+          if (!transferResponse.ok || !transferResult.status) {
+            // The provider rejected the batch. Restore records to approved
+            // only when Paystack explicitly rejected the request.
+            for (let i = 0; i < claimed.length; i++) {
+              await resetClaimAfterRejectedBatch(
+                env,
+                claimed[i],
+                transferResult.message || "Paystack rejected bulk transfer."
+              );
+            }
+
+            throw new HttpError(
+              transferResult.message || "Paystack bulk payout failed.",
+              502
+            );
+          }
+
+          const returned = Array.isArray(transferResult.data)
+            ? transferResult.data
+            : [];
+
+          for (let i = 0; i < claimed.length; i++) {
+            const item = claimed[i];
+
+            const matching = returned.find(function(x) {
+              return x && x.reference === item.transferReference;
+            });
+
+            const path = "withdrawals/" + item.sellerUid + "/" + item.requestId;
+            const w = await firebaseGet(env, path);
+
+            if (w) {
+              w.status = "processing";
+              w.transferCode = matching && matching.transfer_code
+                ? matching.transfer_code
+                : "";
+              w.transferReference = item.transferReference;
+              w.transferSubmittedAt = Date.now();
+
+              await firebasePut(env, path, w);
+            }
+
+            results.push({
+              sellerUid: item.sellerUid,
+              requestId: item.requestId,
+              currency,
+              amount: item.withdrawal.amountCents / 100,
+              status: "processing",
+              transferReference: item.transferReference
+            });
+          }
+
+          // Avoid sending a second currency batch immediately after the first.
+          if (c < currencies.length - 1) {
+            await new Promise(function(resolve) {
+              setTimeout(resolve, 5200);
+            });
+          }
+        }
 
         return response({
           success: true,
-          withdrawal
+          count: results.length,
+          message: "Payout batch submitted. Final paid/failed status will be updated by Paystack webhooks.",
+          results
         }, 200, headers);
       }
 
@@ -1008,9 +1168,9 @@ export default {
   }
 };
 
-// ====================================================
-// RESPONSE AND INPUT HELPERS
-// ====================================================
+// ============================================================
+// GENERAL HELPERS
+// ============================================================
 
 function response(data, status, headers) {
   return new Response(JSON.stringify(data), {
@@ -1020,21 +1180,21 @@ function response(data, status, headers) {
 }
 
 async function readBody(request) {
-  const text = await request.text();
+  const raw = await request.text();
 
-  if (text.length > CONFIG.MAX_BODY_SIZE) {
+  if (raw.length > CONFIG.MAX_BODY_SIZE) {
     throw new HttpError("Request too large.", 413);
   }
 
   try {
-    const value = JSON.parse(text || "{}");
+    const value = JSON.parse(raw || "{}");
 
     if (!value || typeof value !== "object" || Array.isArray(value)) {
       throw new Error("Invalid object.");
     }
 
     return value;
-  } catch (error) {
+  } catch (e) {
     throw new HttpError("Invalid JSON request.", 400);
   }
 }
@@ -1057,9 +1217,77 @@ function safeFileName(value) {
   return name.slice(0, 150);
 }
 
-// ====================================================
-// SHARED REVIEW ELIGIBILITY
-// ====================================================
+function normalizeKenyanPhone(value) {
+  let phone = String(value || "").replace(/[\s()-]/g, "");
+
+  if (phone.indexOf("0") === 0) {
+    phone = "+254" + phone.substring(1);
+  }
+
+  if (phone.indexOf("254") === 0) {
+    phone = "+" + phone;
+  }
+
+  if (!/^\+254[17]\d{8}$/.test(phone)) {
+    throw new HttpError(
+      "Enter a valid Kenyan M-PESA number, for example +2547XXXXXXXX.",
+      400
+    );
+  }
+
+  return phone;
+}
+
+function maskAccount(value) {
+  const s = String(value || "");
+
+  if (s.length <= 4) return "****";
+
+  return "****" + s.slice(-4);
+}
+
+async function getUsdKesRate() {
+  if (cachedKesRate && Date.now() - cachedKesRateAt < CONFIG.FX_MAX_AGE_MS) {
+    return cachedKesRate;
+  }
+
+  const r = await fetch(CONFIG.FX_URL, {
+    headers: {
+      "Accept": "application/json"
+    }
+  });
+
+  if (!r.ok) {
+    throw new HttpError(
+      "Live USD/KES exchange rate is temporarily unavailable. Try again later.",
+      503
+    );
+  }
+
+  const data = await r.json();
+  const rate = Number(data && data.rates ? data.rates.KES : 0);
+
+  if (
+    data.result !== "success" ||
+    data.base_code !== "USD" ||
+    !Number.isFinite(rate) ||
+    rate <= 0
+  ) {
+    throw new HttpError(
+      "A valid USD/KES exchange rate could not be obtained.",
+      503
+    );
+  }
+
+  cachedKesRate = rate;
+  cachedKesRateAt = Date.now();
+
+  return rate;
+}
+
+// ============================================================
+// REVIEW ELIGIBILITY
+// ============================================================
 
 async function getReviewEligibility(env, user, product, productId) {
   const isSeller = !!product.sellerUid && product.sellerUid === user.uid;
@@ -1067,8 +1295,8 @@ async function getReviewEligibility(env, user, product, productId) {
   const rawPrice = product.price === undefined ||
     product.price === null ||
     product.price === ""
-      ? 0
-      : product.price;
+    ? 0
+    : product.price;
 
   const price = Number(rawPrice);
 
@@ -1076,8 +1304,6 @@ async function getReviewEligibility(env, user, product, productId) {
     throw new HttpError("Invalid product price.", 400);
   }
 
-  // A free product needs no payment.
-  // A paid product must have a paid purchase.
   let hasPaidPurchase = price === 0;
 
   if (price > 0) {
@@ -1089,24 +1315,23 @@ async function getReviewEligibility(env, user, product, productId) {
     hasPaidPurchase = !!purchase && purchase.status === "paid";
   }
 
-  // Only a completed file record for this exact UID + product ID qualifies.
   let hasCompletedDownload = false;
 
-  const productFiles = Array.isArray(product.files)
-    ? product.files
-    : [];
+  const files = Array.isArray(product.files) ? product.files : [];
 
-  for (let i = 0; i < productFiles.length; i++) {
+  for (let i = 0; i < files.length; i++) {
     const record = await firebaseGet(
       env,
       "downloads/" + user.uid + "/" + productId + "/files/" + i
     );
 
-    if (record &&
-        record.status === "completed" &&
-        record.buyerUid === user.uid &&
-        record.productId === productId &&
-        Number(record.fileIndex) === i) {
+    if (
+      record &&
+      record.status === "completed" &&
+      record.buyerUid === user.uid &&
+      record.productId === productId &&
+      Number(record.fileIndex) === i
+    ) {
       hasCompletedDownload = true;
       break;
     }
@@ -1147,28 +1372,22 @@ async function getReviewEligibility(env, user, product, productId) {
   };
 }
 
-// ====================================================
-// RESTORE DOWNLOAD STATUS
-// ====================================================
-
 async function restoreDownloadStatus(
   env,
   filePath,
   uid,
   productId,
-  wasPreviouslyCompleted,
+  wasCompleted,
   previous
 ) {
-  const status = wasPreviouslyCompleted
-    ? "completed"
-    : "interrupted";
+  const status = wasCompleted ? "completed" : "interrupted";
 
   const update = {
     status,
     interruptedAt: Date.now()
   };
 
-  if (wasPreviouslyCompleted && previous && previous.completedAt) {
+  if (wasCompleted && previous && previous.completedAt) {
     update.completedAt = previous.completedAt;
   }
 
@@ -1184,9 +1403,9 @@ async function restoreDownloadStatus(
   );
 }
 
-// ====================================================
+// ============================================================
 // FIREBASE AUTHENTICATION
-// ====================================================
+// ============================================================
 
 async function authenticate(request, env) {
   const authorization = request.headers.get("Authorization") || "";
@@ -1223,11 +1442,9 @@ async function authenticate(request, env) {
     throw new HttpError("Firebase user not found.", 401);
   }
 
-  const account = data.users[0];
-
   return {
-    uid: account.localId,
-    email: String(account.email || "").toLowerCase()
+    uid: data.users[0].localId,
+    email: String(data.users[0].email || "").toLowerCase()
   };
 }
 
@@ -1236,10 +1453,9 @@ async function requireAdmin(user) {
     throw new HttpError("Administrator access required.", 403);
   }
 }
-
-// ====================================================
+// ============================================================
 // CLOUDINARY SIGNATURE AND DOWNLOAD
-// ====================================================
+// ============================================================
 
 async function sha1Hex(value) {
   const digest = await crypto.subtle.digest(
@@ -1247,11 +1463,9 @@ async function sha1Hex(value) {
     new TextEncoder().encode(value)
   );
 
-  return Array.from(new Uint8Array(digest))
-    .map(function(b) {
-      return b.toString(16).padStart(2, "0");
-    })
-    .join("");
+  return Array.from(new Uint8Array(digest)).map(function(b) {
+    return b.toString(16).padStart(2, "0");
+  }).join("");
 }
 
 async function cloudinarySignature(parameters, secret) {
@@ -1300,9 +1514,9 @@ async function cloudinaryAssetDownloadUrl(env, file, expiresAt) {
     query.toString();
 }
 
-// ====================================================
-// FIREBASE ADMIN ACCESS TOKEN
-// ====================================================
+// ============================================================
+// FIREBASE ADMIN TOKEN AND DATABASE
+// ============================================================
 
 async function getFirebaseAccessToken(env) {
   if (cachedFirebaseToken && Date.now() < firebaseTokenExpiry) {
@@ -1313,13 +1527,15 @@ async function getFirebaseAccessToken(env) {
 
   try {
     service = JSON.parse(env.FIREBASE_SERVICE_ACCOUNT);
-  } catch (error) {
+  } catch (e) {
     throw new Error("Invalid Firebase service account JSON.");
   }
 
-  if (service.project_id !== CONFIG.FIREBASE_PROJECT_ID ||
-      !service.client_email ||
-      !service.private_key) {
+  if (
+    service.project_id !== CONFIG.FIREBASE_PROJECT_ID ||
+    !service.client_email ||
+    !service.private_key
+  ) {
     throw new Error("Firebase service account does not match FILEORA.");
   }
 
@@ -1345,12 +1561,9 @@ async function getFirebaseAccessToken(env) {
     .replace("-----END PRIVATE KEY-----", "")
     .replace(/\s/g, "");
 
-  const binary = Uint8Array.from(
-    atob(pem),
-    function(c) {
-      return c.charCodeAt(0);
-    }
-  );
+  const binary = Uint8Array.from(atob(pem), function(c) {
+    return c.charCodeAt(0);
+  });
 
   const key = await crypto.subtle.importKey(
     "pkcs8",
@@ -1394,16 +1607,11 @@ async function getFirebaseAccessToken(env) {
 
   cachedFirebaseToken = tokenData.access_token;
 
-  firebaseTokenExpiry =
-    Date.now() +
+  firebaseTokenExpiry = Date.now() +
     (Number(tokenData.expires_in || 3600) - 120) * 1000;
 
   return cachedFirebaseToken;
 }
-
-// ====================================================
-// FIREBASE DATABASE REQUESTS
-// ====================================================
 
 function firebaseUrl(env, path) {
   const base = env.FIREBASE_DATABASE_URL.replace(/\/$/, "");
@@ -1425,8 +1633,8 @@ async function firebaseRequest(env, path, method, body, extraHeaders) {
   };
 
   if (extraHeaders) {
-    Object.keys(extraHeaders).forEach(function(key) {
-      headers[key] = extraHeaders[key];
+    Object.keys(extraHeaders).forEach(function(k) {
+      headers[k] = extraHeaders[k];
     });
   }
 
@@ -1441,9 +1649,7 @@ async function firebaseRequest(env, path, method, body, extraHeaders) {
 
     throw new Error(
       "Firebase database request failed: HTTP " +
-      result.status +
-      ". " +
-      detail.slice(0, 300)
+      result.status + ". " + detail.slice(0, 300)
     );
   }
 
@@ -1465,10 +1671,6 @@ async function firebasePut(env, path, value) {
 async function firebasePatch(env, path, value) {
   return await firebaseRequest(env, path, "PATCH", value);
 }
-
-// ====================================================
-// FIREBASE ETAG / CONDITIONAL PUT
-// ====================================================
 
 async function firebaseGetWithEtag(env, path) {
   const token = await getFirebaseAccessToken(env);
@@ -1513,12 +1715,25 @@ async function firebaseConditionalPut(env, path, value, etag) {
   return true;
 }
 
-// ====================================================
-// SAFE WALLET UPDATES
-// ====================================================
+// ============================================================
+// SEPARATE, IDEMPOTENT USD AND KES WALLETS
+// ============================================================
 
-async function updateWalletOnce(env, uid, operationId, change) {
+function walletFields(currency) {
+  return currency === "KES"
+    ? {
+        available: "availableKesCents",
+        reserved: "reservedKesCents"
+      }
+    : {
+        available: "availableCents",
+        reserved: "reservedCents"
+      };
+}
+
+async function updateWalletOnce(env, uid, operationId, currency, change) {
   const path = "sellerWallets/" + uid;
+  const fields = walletFields(currency);
 
   for (let attempt = 0; attempt < 8; attempt++) {
     const current = await firebaseGetWithEtag(env, path);
@@ -1526,20 +1741,28 @@ async function updateWalletOnce(env, uid, operationId, change) {
     const wallet = current.value || {
       availableCents: 0,
       reservedCents: 0,
+      availableKesCents: 0,
+      reservedKesCents: 0,
       processedOperations: {}
     };
 
-    wallet.availableCents = Number(wallet.availableCents || 0);
-    wallet.reservedCents = Number(wallet.reservedCents || 0);
+    [
+      "availableCents",
+      "reservedCents",
+      "availableKesCents",
+      "reservedKesCents"
+    ].forEach(function(k) {
+      wallet[k] = Number(wallet[k] || 0);
 
-    if (!Number.isSafeInteger(wallet.availableCents) ||
-        !Number.isSafeInteger(wallet.reservedCents) ||
-        wallet.availableCents < 0 ||
-        wallet.reservedCents < 0) {
-      throw new Error("Invalid seller wallet balance.");
-    }
+      if (!Number.isSafeInteger(wallet[k]) || wallet[k] < 0) {
+        throw new Error("Invalid seller wallet balance.");
+      }
+    });
 
-    if (!wallet.processedOperations) {
+    if (
+      !wallet.processedOperations ||
+      typeof wallet.processedOperations !== "object"
+    ) {
       wallet.processedOperations = {};
     }
 
@@ -1549,21 +1772,27 @@ async function updateWalletOnce(env, uid, operationId, change) {
 
     change(wallet);
 
-    if (!Number.isSafeInteger(wallet.availableCents) ||
-        !Number.isSafeInteger(wallet.reservedCents) ||
-        wallet.availableCents < 0 ||
-        wallet.reservedCents < 0) {
-      throw new Error("Wallet update would create an invalid balance.");
-    }
+    [
+      "availableCents",
+      "reservedCents",
+      "availableKesCents",
+      "reservedKesCents"
+    ].forEach(function(k) {
+      if (!Number.isSafeInteger(wallet[k]) || wallet[k] < 0) {
+        throw new Error("Wallet update would create an invalid balance.");
+      }
+    });
 
     wallet.processedOperations[operationId] = Date.now();
 
-    if (await firebaseConditionalPut(
-      env,
-      path,
-      wallet,
-      current.etag
-    )) {
+    if (
+      await firebaseConditionalPut(
+        env,
+        path,
+        wallet,
+        current.etag
+      )
+    ) {
       return true;
     }
   }
@@ -1571,9 +1800,60 @@ async function updateWalletOnce(env, uid, operationId, change) {
   throw new Error("Wallet is busy. Please retry the request.");
 }
 
-// ====================================================
-// PAYSTACK SIGNATURE
-// ====================================================
+async function releaseReservedWithdrawal(
+  env,
+  uid,
+  requestId,
+  currency,
+  amountCents,
+  suffix
+) {
+  await updateWalletOnce(
+    env,
+    uid,
+    "withdraw_release_" + suffix + "_" + requestId,
+    currency,
+    function(wallet) {
+      const f = walletFields(currency);
+
+      if (wallet[f.reserved] < amountCents) {
+        throw new HttpError("Reserved balance is inconsistent.", 409);
+      }
+
+      wallet[f.reserved] -= amountCents;
+      wallet[f.available] += amountCents;
+    }
+  );
+}
+
+async function consumeReservedWithdrawal(
+  env,
+  uid,
+  requestId,
+  currency,
+  amountCents,
+  suffix
+) {
+  await updateWalletOnce(
+    env,
+    uid,
+    "withdraw_consume_" + suffix + "_" + requestId,
+    currency,
+    function(wallet) {
+      const f = walletFields(currency);
+
+      if (wallet[f.reserved] < amountCents) {
+        throw new HttpError("Reserved balance is inconsistent.", 409);
+      }
+
+      wallet[f.reserved] -= amountCents;
+    }
+  );
+}
+
+// ============================================================
+// PAYSTACK SIGNATURE AND PAYMENT COMPLETION
+// ============================================================
 
 async function verifyPaystackSignature(raw, signature, secret) {
   if (!signature) return false;
@@ -1595,10 +1875,8 @@ async function verifyPaystackSignature(raw, signature, secret) {
     new TextEncoder().encode(raw)
   );
 
-  const expected = toHex(new Uint8Array(signed));
-
   return timingSafeEqual(
-    expected.toLowerCase(),
+    toHex(new Uint8Array(signed)).toLowerCase(),
     String(signature).toLowerCase()
   );
 }
@@ -1606,18 +1884,14 @@ async function verifyPaystackSignature(raw, signature, secret) {
 function timingSafeEqual(a, b) {
   if (a.length !== b.length) return false;
 
-  let difference = 0;
+  let diff = 0;
 
   for (let i = 0; i < a.length; i++) {
-    difference |= a.charCodeAt(i) ^ b.charCodeAt(i);
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
   }
 
-  return difference === 0;
+  return diff === 0;
 }
-
-// ====================================================
-// COMPLETE AND RECORD A PAYMENT
-// ====================================================
 
 async function completePayment(env, reference) {
   requirePaystack(env);
@@ -1628,10 +1902,7 @@ async function completePayment(env, reference) {
     throw new HttpError("Invalid payment reference.", 400);
   }
 
-  const payment = await firebaseGet(
-    env,
-    "payments/" + reference
-  );
+  const payment = await firebaseGet(env, "payments/" + reference);
 
   if (!payment) {
     throw new HttpError("Payment reference not found.", 404);
@@ -1639,12 +1910,14 @@ async function completePayment(env, reference) {
 
   if (payment.status === "paid") return true;
 
-  if (payment.status !== "pending" &&
-      payment.status !== "processing") {
+  if (
+    payment.status !== "pending" &&
+    payment.status !== "processing"
+  ) {
     return false;
   }
 
-  const result = await fetch(
+  const vr = await fetch(
     "https://api.paystack.co/transaction/verify/" +
     encodeURIComponent(reference),
     {
@@ -1654,27 +1927,34 @@ async function completePayment(env, reference) {
     }
   );
 
-  const verification = await result.json();
+  const verification = await vr.json();
 
-  if (!result.ok ||
-      !verification.status ||
-      !verification.data ||
-      verification.data.status !== "success") {
+  if (
+    !vr.ok ||
+    !verification.status ||
+    !verification.data ||
+    verification.data.status !== "success"
+  ) {
     return false;
   }
 
   const transaction = verification.data;
+  const expectedCurrency = payment.currency || "USD";
 
-  if (transaction.reference !== reference ||
-      Number(transaction.amount) !== Number(payment.amountCents) ||
-      transaction.currency !== CONFIG.CURRENCY) {
+  if (
+    transaction.reference !== reference ||
+    Number(transaction.amount) !== Number(payment.amountCents) ||
+    transaction.currency !== expectedCurrency
+  ) {
     throw new Error("Payment reference, amount or currency mismatch.");
   }
 
-  if (!payment.buyerUid ||
-      !payment.sellerUid ||
-      !payment.productId ||
-      payment.buyerUid === payment.sellerUid) {
+  if (
+    !payment.buyerUid ||
+    !payment.sellerUid ||
+    !payment.productId ||
+    payment.buyerUid === payment.sellerUid
+  ) {
     throw new Error("Invalid payment ownership information.");
   }
 
@@ -1689,14 +1969,17 @@ async function completePayment(env, reference) {
   );
 
   const sellerCents = amountCents - commissionCents;
+  const currency = expectedCurrency;
+  const fields = walletFields(currency);
   const now = Date.now();
 
   await updateWalletOnce(
     env,
     payment.sellerUid,
     "payment_" + reference,
+    currency,
     function(wallet) {
-      wallet.availableCents += sellerCents;
+      wallet[fields.available] += sellerCents;
     }
   );
 
@@ -1705,7 +1988,7 @@ async function completePayment(env, reference) {
     buyerUid: payment.buyerUid,
     sellerUid: payment.sellerUid,
     amountCents,
-    currency: CONFIG.CURRENCY,
+    currency,
     status: "paid",
     reference,
     paidAt: now
@@ -1716,8 +1999,7 @@ async function completePayment(env, reference) {
     "purchases/" + payment.buyerUid + "/" + payment.productId,
     purchase
   );
-
-  await firebasePut(
+    await firebasePut(
     env,
     "sellerEarnings/" + payment.sellerUid + "/" + reference,
     {
@@ -1726,7 +2008,7 @@ async function completePayment(env, reference) {
       grossCents: amountCents,
       commissionCents,
       sellerCents,
-      currency: CONFIG.CURRENCY,
+      currency,
       createdAt: now
     }
   );
@@ -1736,6 +2018,7 @@ async function completePayment(env, reference) {
     "sellerWalletCredits/" + payment.sellerUid + "/" + reference,
     {
       amountCents: sellerCents,
+      currency,
       reference,
       createdAt: now
     }
@@ -1748,16 +2031,277 @@ async function completePayment(env, reference) {
       status: "paid",
       verifiedAt: now,
       commissionCents,
-      sellerCents
+      sellerCents,
+      currency
     }
   );
 
   return true;
 }
 
-// ====================================================
+// ============================================================
+// TREASURER BULK PAYOUT HELPERS
+// ============================================================
+
+async function collectApprovedWithdrawals(env, requestedIds) {
+  const all = await firebaseGet(env, "withdrawals");
+  const list = [];
+
+  if (!all || typeof all !== "object") {
+    return list;
+  }
+
+  for (const sellerUid of Object.keys(all)) {
+    const sellerItems = all[sellerUid];
+
+    if (!sellerItems || typeof sellerItems !== "object") {
+      continue;
+    }
+
+    for (const requestId of Object.keys(sellerItems)) {
+      if (
+        requestedIds.length &&
+        requestedIds.indexOf(requestId) < 0
+      ) {
+        continue;
+      }
+
+      const w = sellerItems[requestId];
+
+      if (!w || w.status !== "approved") {
+        continue;
+      }
+
+      const currency = w.currency === "KES" ? "KES" : "USD";
+
+      if (!w.recipientCode) {
+        throw new HttpError(
+          "A payout recipient is missing for request " +
+          requestId + ".",
+          409
+        );
+      }
+
+      const amount = Number(w.amountCents);
+
+      if (!Number.isSafeInteger(amount) || amount <= 0) {
+        throw new HttpError(
+          "Invalid withdrawal amount for request " +
+          requestId + ".",
+          409
+        );
+      }
+
+      list.push({
+        sellerUid,
+        requestId,
+        currency,
+        withdrawal: w
+      });
+    }
+  }
+
+  return list;
+}
+
+async function claimWithdrawalForTransfer(env, item) {
+  const path =
+    "withdrawals/" + item.sellerUid + "/" + item.requestId;
+
+  const current = await firebaseGetWithEtag(env, path);
+  const w = current.value;
+
+  if (!w || w.status !== "approved") {
+    return null;
+  }
+
+  const transferReference =
+    "FOWD_" + crypto.randomUUID().replace(/-/g, "");
+
+  w.status = "processing";
+  w.transferReference = transferReference;
+  w.transferSubmittedAt = Date.now();
+  w.updatedAt = Date.now();
+
+  const saved = await firebaseConditionalPut(
+    env,
+    path,
+    w,
+    current.etag
+  );
+
+  if (!saved) {
+    return null;
+  }
+
+  await firebasePut(
+    env,
+    "paystackTransfers/" + transferReference,
+    {
+      sellerUid: item.sellerUid,
+      requestId: item.requestId,
+      currency: item.currency,
+      amountCents: Number(w.amountCents),
+      status: "processing",
+      createdAt: Date.now()
+    }
+  );
+
+  return {
+    sellerUid: item.sellerUid,
+    requestId: item.requestId,
+    withdrawal: w,
+    transferReference
+  };
+}
+
+async function resetClaimAfterRejectedBatch(env, item, message) {
+  const path =
+    "withdrawals/" + item.sellerUid + "/" + item.requestId;
+
+  const w = await firebaseGet(env, path);
+
+  if (
+    w &&
+    w.status === "processing" &&
+    w.transferReference === item.transferReference
+  ) {
+    w.status = "approved";
+    w.transferError = String(
+      message || "Transfer request rejected."
+    ).slice(0, 300);
+
+    w.updatedAt = Date.now();
+
+    await firebasePut(env, path, w);
+  }
+
+  await firebasePatch(
+    env,
+    "paystackTransfers/" + item.transferReference,
+    {
+      status: "rejected",
+      error: String(message || "").slice(0, 300)
+    }
+  );
+}
+
+async function handleTransferWebhook(env, eventName, data) {
+  const reference = cleanId(data.reference);
+
+  if (!reference) {
+    return;
+  }
+
+  const index = await firebaseGet(
+    env,
+    "paystackTransfers/" + reference
+  );
+
+  if (!index) {
+    return;
+  }
+
+  const currency = index.currency === "KES" ? "KES" : "USD";
+  const amountCents = Number(index.amountCents);
+
+  if (!Number.isSafeInteger(amountCents) || amountCents <= 0) {
+    return;
+  }
+
+  if (data.currency && data.currency !== currency) {
+    throw new Error("Transfer webhook currency mismatch.");
+  }
+
+  if (
+    data.amount !== undefined &&
+    Number(data.amount) !== amountCents
+  ) {
+    throw new Error("Transfer webhook amount mismatch.");
+  }
+
+  const path =
+    "withdrawals/" + index.sellerUid + "/" + index.requestId;
+
+  const current = await firebaseGetWithEtag(env, path);
+  const w = current.value;
+
+  if (!w || w.transferReference !== reference) {
+    return;
+  }
+
+  if (eventName === "transfer.success") {
+    if (w.status === "paid") {
+      return;
+    }
+
+    await consumeReservedWithdrawal(
+      env,
+      index.sellerUid,
+      index.requestId,
+      currency,
+      amountCents,
+      "paystack_success"
+    );
+
+    w.status = "paid";
+    w.paidAt = Date.now();
+
+    w.paystackTransferCode =
+      data.transfer_code || w.transferCode || "";
+
+  } else if (
+    eventName === "transfer.failed" ||
+    eventName === "transfer.reversed"
+  ) {
+    if (w.status === "failed" || w.status === "reversed") {
+      return;
+    }
+
+    await releaseReservedWithdrawal(
+      env,
+      index.sellerUid,
+      index.requestId,
+      currency,
+      amountCents,
+      "paystack_" + eventName.replace(".", "_")
+    );
+
+    w.status =
+      eventName === "transfer.reversed"
+        ? "reversed"
+        : "failed";
+
+    w.failedAt = Date.now();
+
+    w.transferFailureReason = String(
+      data.reason || data.message || eventName
+    ).slice(0, 300);
+  }
+
+  w.updatedAt = Date.now();
+
+  await firebaseConditionalPut(
+    env,
+    path,
+    w,
+    current.etag
+  );
+
+  await firebasePatch(
+    env,
+    "paystackTransfers/" + reference,
+    {
+      status: eventName,
+      eventAt: Date.now(),
+      transferCode: data.transfer_code || ""
+    }
+  );
+}
+
+// ============================================================
 // ENCODING
-// ====================================================
+// ============================================================
 
 function base64url(value) {
   return btoa(unescape(encodeURIComponent(value)))
@@ -1780,9 +2324,7 @@ function base64urlBytes(bytes) {
 }
 
 function toHex(bytes) {
-  return Array.from(bytes)
-    .map(function(b) {
-      return b.toString(16).padStart(2, "0");
-    })
-    .join("");
+  return Array.from(bytes).map(function(b) {
+    return b.toString(16).padStart(2, "0");
+  }).join("");
 }
