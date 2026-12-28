@@ -11,6 +11,11 @@
 // - Seller withdrawals and admin platform payouts
 // - Paystack webhook settlement, failure and reversal handling
 // - Product download and verified review endpoints
+// - Admin Paystack transfer verification/reconciliation endpoints
+//
+// Admin transfer recovery:
+// GET  /api/admin/transfers/checking
+// POST /api/admin/transfers/reconcile  body: {} or {"references":[...]}
 //
 // Required Worker secrets:
 // FIREBASE_SERVICE_ACCOUNT       Full Firebase service-account JSON
@@ -32,6 +37,7 @@ const CONFIG = {
   SELLER_PERCENT: 85,
   MIN_WITHDRAWAL_CENTS: 200,
   MAX_BODY_SIZE: 1024 * 1024,
+  MAX_UPLOAD_BODY_SIZE: 100 * 1024 * 1024,
   MAX_SELLER_FILE_SIZE: 5 * 1024 * 1024,
   DOWNLOAD_LINK_SECONDS: 600,
   FIREBASE_PROJECT_ID: "fileora-7bf62",
@@ -113,7 +119,7 @@ export default {
       }
 
       if (method === "POST" && path === "/api/files/upload") {
-        const body = await readBody(request);
+        const body = await readBody(request, CONFIG.MAX_UPLOAD_BODY_SIZE);
         return response(await uploadFile(env, user, body), 200, cors);
       }
 
@@ -174,6 +180,17 @@ export default {
         await requireAdmin(user);
         const body = await readBody(request);
         return response(await processBulkSellerWithdrawals(env, body), 200, cors);
+      }
+
+      if (path === "/api/admin/transfers/checking" && method === "GET") {
+        await requireAdmin(user);
+        return response(await listCheckingTransfers(env), 200, cors);
+      }
+
+      if (path === "/api/admin/transfers/reconcile" && method === "POST") {
+        await requireAdmin(user);
+        const body = await readBody(request);
+        return response(await reconcileCheckingTransfers(env, body), 200, cors);
       }
 
       if (path === "/api/admin/platform/earnings" && method === "GET") {
@@ -240,9 +257,10 @@ function validateEnvironment(env) {
   }
 }
 
-async function readBody(request) {
+async function readBody(request, maxSize) {
   const textBody = await request.text();
-  if (textBody.length > CONFIG.MAX_BODY_SIZE) throw new HttpError(413, "Request body is too large.");
+  const limit = Number(maxSize) > 0 ? Number(maxSize) : CONFIG.MAX_BODY_SIZE;
+  if (textBody.length > limit) throw new HttpError(413, "Request body is too large.");
   try { return textBody ? JSON.parse(textBody) : {}; }
   catch (_) { throw new HttpError(400, "Invalid JSON request body."); }
 }
@@ -798,7 +816,15 @@ async function requestSellerWithdrawal(env, user, body) {
     currency, amountCents, recipientCode: recipient.recipientCode,
     status: "pending", createdAt: now()
   };
-  await firebasePut(env, "sellerWithdrawals/" + requestId, record);
+  try {
+    await firebasePut(env, "sellerWithdrawals/" + requestId, record);
+  } catch (error) {
+    await updateWalletOnce(env, user.uid, "seller_withdrawal_create_rollback_" + requestId, currency, {
+      ["reserved" + (currency === "USD" ? "UsdCents" : "KesCents")]: -amountCents,
+      ["available" + (currency === "USD" ? "UsdCents" : "KesCents")]: amountCents
+    });
+    throw error;
+  }
   return { success: true, requestId, currency, amountCents, status: "pending" };
 }
 
@@ -834,11 +860,16 @@ async function adminUpdateWithdrawal(env, body) {
   const record = await firebaseGet(env, "sellerWithdrawals/" + id);
   if (!record) throw new HttpError(404, "Withdrawal not found.");
   if (action === "reject") {
+    if (!["pending", "approved"].includes(record.status)) {
+      throw new HttpError(409, "Only pending or approved withdrawals can be rejected.");
+    }
     await releaseSellerFunds(env, record, "seller_reject_" + id, false);
     await firebasePatch(env, "sellerWithdrawals/" + id, { status: "rejected", updatedAt: now(), adminNote: String(body.note || "") });
   } else if (action === "approve") {
+    if (record.status !== "pending") throw new HttpError(409, "Only pending withdrawals can be approved.");
     await firebasePatch(env, "sellerWithdrawals/" + id, { status: "approved", approvedAt: now() });
   } else {
+    if (record.status !== "approved") throw new HttpError(409, "Only approved withdrawals can be marked as manually paid.");
     await releaseSellerFunds(env, record, "seller_manual_paid_" + id, true);
     await firebasePatch(env, "sellerWithdrawals/" + id, { status: "paid", paidAt: now(), paymentMethod: "manual" });
   }
@@ -868,25 +899,38 @@ async function processBulkSellerWithdrawals(env, body) {
     if (!list.length) continue;
     const transfers = [];
     for (const r of list) {
-      const reference = "FILEORA_SELLER_" + r.requestId;
+      const reference = makeTransferReference("fileora_seller_", r.requestId);
       transfers.push({
         amount: Number(r.amountCents), recipient: r.recipientCode,
         reference, reason: "FILEORA seller withdrawal"
       });
       await firebasePut(env, "paystackTransfers/" + reference, {
         type: "seller", requestId: r.requestId, sellerUid: r.sellerUid,
-        currency, amountCents: r.amountCents, status: "processing", createdAt: now()
+        currency, amountCents: Number(r.amountCents), reference,
+        status: "initiating", createdAt: now()
       });
-      await firebasePatch(env, "sellerWithdrawals/" + r.requestId, { status: "processing", transferReference: reference });
+      await firebasePatch(env, "sellerWithdrawals/" + r.requestId, {
+        status: "processing", transferReference: reference, updatedAt: now()
+      });
     }
     try {
       const batch = await paystackRequest(env, "/transfer/bulk", "POST", { currency, source: "balance", transfers });
       results.push({ currency, accepted: true, data: batch });
     } catch (e) {
+      // A timeout or network error does not prove Paystack rejected the bulk transfer.
+      // Keep each withdrawal reserved and mark it for verification; never retry by
+      // creating another transfer until the existing reference is reconciled.
       for (const r of list) {
-        await firebasePatch(env, "sellerWithdrawals/" + r.requestId, { status: "approved", transferError: e.message });
+        const ref = makeTransferReference("fileora_seller_", r.requestId);
+        await firebasePatch(env, "sellerWithdrawals/" + r.requestId, {
+          status: "checking", transferReference: ref,
+          transferError: e.message, updatedAt: now()
+        });
+        await firebasePatch(env, "paystackTransfers/" + ref, {
+          status: "checking", error: e.message, updatedAt: now()
+        });
       }
-      results.push({ currency, accepted: false, error: e.message });
+      results.push({ currency, accepted: false, status: "checking", error: e.message });
     }
   }
   return { results };
@@ -925,10 +969,18 @@ async function reconcilePlatformCommissions(env, body) {
     }
     const currency = currencyCode(p.currency);
     const gross = Number(p.amountCents);
+    if (!Number.isSafeInteger(gross) || gross <= 0) {
+      skipped++;
+      continue;
+    }
     const commission = Number.isSafeInteger(Number(p.commissionCents))
       ? Number(p.commissionCents)
       : Math.round(gross * CONFIG.COMMISSION_PERCENT / 100);
-    if (!Number.isSafeInteger(commission) || commission < 0 || commission > gross) {
+    const sellerNet = Number.isSafeInteger(Number(p.sellerNetCents))
+      ? Number(p.sellerNetCents)
+      : gross - commission;
+    if (!Number.isSafeInteger(commission) || commission < 0 || commission > gross ||
+        !Number.isSafeInteger(sellerNet) || sellerNet !== gross - commission) {
       skipped++;
       continue;
     }
@@ -941,7 +993,7 @@ async function reconcilePlatformCommissions(env, body) {
       reference: ref, productId: p.productId || "",
       buyerUid: p.buyerUid, sellerUid: p.sellerUid, currency,
       grossCents: gross, commissionCents: commission,
-      sellerNetCents: Number(p.sellerNetCents || (gross - commission)),
+      sellerNetCents: sellerNet,
       createdAt: p.createdAt || p.paidAt || now(),
       creditedAt: now(), reconciled: true
     });
@@ -967,7 +1019,7 @@ async function createPlatformPayout(env, body) {
     status: "initiating", createdAt: now()
   };
   await firebasePut(env, "platformPayouts/" + id, record);
-  const reference = "FILEORA_PLATFORM_" + id;
+  const reference = makeTransferReference("fileora_platform_", id);
   await firebasePut(env, "platformPayoutTransfers/" + reference, {
     requestId: id, currency, amountCents, status: "initiating", createdAt: now()
   });
@@ -1022,7 +1074,8 @@ async function listPlatformPayouts(env) {
 }
 
 async function handleTransferWebhook(env, eventName, data) {
-  const reference = cleanId(data.reference);
+  const reference = cleanId(data && data.reference);
+  if (!reference) return;
   const platform = await firebaseGet(env, "platformPayoutTransfers/" + reference);
   if (platform) {
     await handlePlatformTransferWebhook(env, eventName, data, reference, platform);
@@ -1032,15 +1085,36 @@ async function handleTransferWebhook(env, eventName, data) {
   if (!seller) return;
   const record = await firebaseGet(env, "sellerWithdrawals/" + seller.requestId);
   if (!record) return;
+  if (data.amount !== undefined && Number(data.amount) !== Number(record.amountCents)) return;
+  if (data.currency && String(data.currency).toUpperCase() !== String(record.currency).toUpperCase()) return;
+
+  const status = String(record.status || "").toLowerCase();
+  const suffix = record.currency === "USD" ? "UsdCents" : "KesCents";
+  const amount = Number(record.amountCents);
+
   if (eventName === "transfer.success") {
+    if (["reversed", "failed", "rejected"].includes(status)) return;
     await releaseSellerFunds(env, record, "seller_transfer_paid_" + reference, true);
     await firebasePatch(env, "sellerWithdrawals/" + seller.requestId, { status: "paid", paidAt: now() });
     await firebasePatch(env, "paystackTransfers/" + reference, { status: "success", completedAt: now() });
   } else if (eventName === "transfer.failed") {
+    if (["paid", "reversed", "failed", "rejected"].includes(status)) return;
     await releaseSellerFunds(env, record, "seller_transfer_failed_" + reference, false);
     await firebasePatch(env, "sellerWithdrawals/" + seller.requestId, { status: "failed", failedAt: now() });
     await firebasePatch(env, "paystackTransfers/" + reference, { status: "failed", completedAt: now() });
   } else if (eventName === "transfer.reversed") {
+    if (status === "reversed" || status === "failed" || status === "rejected") return;
+    if (status === "paid") {
+      await updateWalletOnce(env, record.sellerUid, "seller_transfer_reversed_paid_" + reference, record.currency, {
+        ["paid" + suffix]: -amount,
+        ["available" + suffix]: amount
+      });
+    } else {
+      await updateWalletOnce(env, record.sellerUid, "seller_transfer_reversed_reserved_" + reference, record.currency, {
+        ["reserved" + suffix]: -amount,
+        ["available" + suffix]: amount
+      });
+    }
     await firebasePatch(env, "sellerWithdrawals/" + seller.requestId, { status: "reversed", reversedAt: now() });
     await firebasePatch(env, "paystackTransfers/" + reference, { status: "reversed", completedAt: now() });
   }
@@ -1049,31 +1123,151 @@ async function handleTransferWebhook(env, eventName, data) {
 async function handlePlatformTransferWebhook(env, eventName, data, reference, transfer) {
   const payout = await firebaseGet(env, "platformPayouts/" + transfer.requestId);
   if (!payout) return;
-  if (Number(data.amount) && Number(data.amount) !== Number(payout.amountCents)) return;
-  if (data.currency && String(data.currency).toUpperCase() !== payout.currency) return;
+  if (data.amount !== undefined && Number(data.amount) !== Number(payout.amountCents)) return;
+  if (data.currency && String(data.currency).toUpperCase() !== String(payout.currency).toUpperCase()) return;
   const suffix = payout.currency === "USD" ? "UsdCents" : "KesCents";
+  const amount = Number(payout.amountCents);
+  const status = String(payout.status || "").toLowerCase();
+
   if (eventName === "transfer.success") {
+    if (["reversed", "failed", "rejected"].includes(status)) return;
     await updatePlatformWalletOnce(env, "platform_payout_success_" + reference, payout.currency, {
-      ["reserved" + suffix]: -Number(payout.amountCents),
-      ["paid" + suffix]: Number(payout.amountCents)
+      ["reserved" + suffix]: -amount,
+      ["paid" + suffix]: amount
     });
     await firebasePatch(env, "platformPayouts/" + payout.requestId, { status: "paid", paidAt: now() });
     await firebasePatch(env, "platformPayoutTransfers/" + reference, { status: "success", completedAt: now() });
   } else if (eventName === "transfer.failed") {
+    if (["paid", "reversed", "failed", "rejected"].includes(status)) return;
     await updatePlatformWalletOnce(env, "platform_payout_failed_" + reference, payout.currency, {
-      ["reserved" + suffix]: -Number(payout.amountCents),
-      ["available" + suffix]: Number(payout.amountCents)
+      ["reserved" + suffix]: -amount,
+      ["available" + suffix]: amount
     });
     await firebasePatch(env, "platformPayouts/" + payout.requestId, { status: "failed", failedAt: now() });
     await firebasePatch(env, "platformPayoutTransfers/" + reference, { status: "failed", completedAt: now() });
   } else if (eventName === "transfer.reversed") {
-    await updatePlatformWalletOnce(env, "platform_payout_reversed_" + reference, payout.currency, {
-      ["paid" + suffix]: -Number(payout.amountCents),
-      ["available" + suffix]: Number(payout.amountCents)
-    });
+    if (["reversed", "failed", "rejected"].includes(status)) return;
+    if (status === "paid") {
+      await updatePlatformWalletOnce(env, "platform_payout_reversed_paid_" + reference, payout.currency, {
+        ["paid" + suffix]: -amount,
+        ["available" + suffix]: amount
+      });
+    } else {
+      await updatePlatformWalletOnce(env, "platform_payout_reversed_reserved_" + reference, payout.currency, {
+        ["reserved" + suffix]: -amount,
+        ["available" + suffix]: amount
+      });
+    }
     await firebasePatch(env, "platformPayouts/" + payout.requestId, { status: "reversed", reversedAt: now() });
     await firebasePatch(env, "platformPayoutTransfers/" + reference, { status: "reversed", completedAt: now() });
   }
+}
+
+// ------------------------- Transfer reconciliation -------------------------
+
+function makeTransferReference(prefix, id) {
+  const safe = String(id || "").toLowerCase().replace(/[^a-z0-9_-]/g, "_");
+  const reference = (String(prefix || "fileora_").toLowerCase() + safe).slice(0, 50);
+  if (reference.length < 16 || !/^[a-z0-9_-]+$/.test(reference)) {
+    throw new HttpError(400, "Could not create a valid Paystack transfer reference.");
+  }
+  return reference;
+}
+
+async function listCheckingTransfers(env) {
+  const sellers = await firebaseGet(env, "sellerWithdrawals") || {};
+  const platforms = await firebaseGet(env, "platformPayouts") || {};
+  const transfers = [];
+
+  for (const id of Object.keys(sellers)) {
+    const r = sellers[id] || {};
+    if (r.status !== "checking") continue;
+    transfers.push({
+      type: "seller", requestId: id,
+      reference: r.transferReference || "",
+      sellerUid: r.sellerUid || "",
+      currency: r.currency || "",
+      amountCents: Number(r.amountCents || 0),
+      status: r.status, createdAt: Number(r.createdAt || 0)
+    });
+  }
+  for (const id of Object.keys(platforms)) {
+    const r = platforms[id] || {};
+    if (r.status !== "checking") continue;
+    transfers.push({
+      type: "platform", requestId: id,
+      reference: r.transferReference || "",
+      currency: r.currency || "",
+      amountCents: Number(r.amountCents || 0),
+      status: r.status, createdAt: Number(r.createdAt || 0)
+    });
+  }
+  transfers.sort((a, b) => a.createdAt - b.createdAt);
+  return { count: transfers.length, transfers };
+}
+
+async function reconcileCheckingTransfers(env, body) {
+  let references;
+  if (Array.isArray(body.references) && body.references.length) {
+    if (body.references.length > 100) throw new HttpError(400, "Maximum 100 transfer references per request.");
+    references = body.references.map(cleanId).filter(Boolean);
+  } else {
+    const pending = await listCheckingTransfers(env);
+    references = pending.transfers.map(x => x.reference).filter(Boolean);
+  }
+  references = Array.from(new Set(references));
+  const results = [];
+  for (const reference of references) {
+    try {
+      results.push(await reconcileOneTransfer(env, reference));
+    } catch (error) {
+      results.push({
+        reference, status: "checking", resolved: false,
+        message: error.message || "Transfer verification failed."
+      });
+    }
+  }
+  return {
+    success: true,
+    checked: results.length,
+    resolved: results.filter(x => x.resolved).length,
+    unresolved: results.filter(x => !x.resolved).length,
+    results
+  };
+}
+
+async function reconcileOneTransfer(env, reference) {
+  reference = cleanId(reference);
+  if (!reference) throw new HttpError(400, "Invalid transfer reference.");
+  const seller = await firebaseGet(env, "paystackTransfers/" + reference);
+  const platform = await firebaseGet(env, "platformPayoutTransfers/" + reference);
+  const transfer = seller || platform;
+  if (!transfer) return { reference, status: "not_found", resolved: false };
+
+  let verified;
+  try {
+    verified = await paystackRequest(env, "/transfer/verify/" + encodeURIComponent(reference), "GET");
+  } catch (error) {
+    return {
+      reference, status: "checking", resolved: false,
+      message: "Paystack could not confirm the transfer. Funds remain reserved."
+    };
+  }
+  if (!verified || String(verified.reference || "") !== reference) {
+    return { reference, status: "checking", resolved: false, message: "Paystack reference mismatch." };
+  }
+  if (Number(verified.amount) !== Number(transfer.amountCents) ||
+      String(verified.currency || "").toUpperCase() !== String(transfer.currency || "").toUpperCase()) {
+    return { reference, status: "checking", resolved: false, message: "Paystack amount or currency mismatch." };
+  }
+  const status = String(verified.status || "").toLowerCase();
+  if (!["success", "failed", "reversed"].includes(status)) {
+    return { reference, status: "checking", resolved: false, message: "Transfer is pending; no wallet changes were made." };
+  }
+  const eventName = status === "success" ? "transfer.success" :
+    status === "failed" ? "transfer.failed" : "transfer.reversed";
+  await handleTransferWebhook(env, eventName, verified);
+  return { reference, status, resolved: true };
 }
 
 // ------------------------- Seller order view -------------------------
