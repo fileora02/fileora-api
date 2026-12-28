@@ -254,129 +254,164 @@ export default {
       }
 
       // Initialize USD hosted checkout or KES M-PESA STK push.
+      
+      // ========================================================
+      // PAYMENT INITIALIZATION
+      // Card = hosted Paystack card checkout.
+      // paystack_methods = hosted Paystack checkout with
+      // all methods enabled on the merchant account.
+      // Neither hosted option requests an M-PESA phone number.
+      // ========================================================
       if (url.pathname === "/api/payments/initialize" && method === "POST") {
         requirePaystack(env);
+
         const body = await readBody(request);
         const productId = cleanId(body.productId);
         const currency = String(body.currency || "USD").toUpperCase();
+        const paymentMode = String(body.paymentMode || "paystack_methods").toLowerCase();
 
         if (!productId) throw new HttpError("Product ID required.", 400);
+
         if (currency !== "USD" && currency !== "KES") {
           throw new HttpError("Choose USD or KES.", 400);
         }
 
+        if (paymentMode !== "card" && paymentMode !== "paystack_methods") {
+          throw new HttpError("Choose Card or M-PESA & Other Methods.", 400);
+        }
+
         const product = await firebaseGet(env, "products/" + productId);
-        if (!product || !product.title) throw new HttpError("Product not found.", 404);
+
+        if (!product || !product.title) {
+          throw new HttpError("Product not found.", 404);
+        }
 
         const price = Number(product.price);
-        if (!Number.isFinite(price) || price <= 0) throw new HttpError("Invalid product price.", 400);
+
+        if (!Number.isFinite(price) || price <= 0) {
+          throw new HttpError("Invalid product price.", 400);
+        }
+
         if (!product.sellerUid || product.sellerUid === user.uid) {
           throw new HttpError("Invalid seller or you cannot purchase your own product.", 400);
         }
 
         const usdCents = Math.round(price * 100);
+
         if (!Number.isSafeInteger(usdCents) || usdCents < 1) {
           throw new HttpError("Invalid product price.", 400);
         }
 
-        const reference = "FILEORA_" + crypto.randomUUID().replace(/-/g, "");
         let amountCents = usdCents;
         let exchangeRate = null;
 
         if (currency === "KES") {
           exchangeRate = await getUsdKesRate();
-          amountCents = Math.round((usdCents / 100) * exchangeRate * 100);
+          amountCents = Math.round(price * exchangeRate * 100);
+
           if (!Number.isSafeInteger(amountCents) || amountCents < 1) {
             throw new HttpError("KES amount could not be calculated.", 503);
           }
         }
 
+        const reference = "FILEORA_" +
+          crypto.randomUUID().replace(/-/g, "");
+
         const pending = {
-          reference,
-          productId,
+          reference: reference,
+          productId: productId,
           buyerUid: user.uid,
           buyerEmail: user.email,
           sellerUid: product.sellerUid,
-          amountCents,
+          amountCents: amountCents,
           originalUsdCents: usdCents,
-          currency,
-          exchangeRate,
+          currency: currency,
+          exchangeRate: exchangeRate,
+          paymentMode: paymentMode,
           status: "pending",
           createdAt: Date.now()
         };
+
         await firebasePut(env, "payments/" + reference, pending);
 
-        if (currency === "USD") {
-          const pr = await fetch("https://api.paystack.co/transaction/initialize", {
+        // Card checkout: restrict Paystack checkout to card.
+        // Other methods: leave channels unrestricted so Paystack
+        // displays the payment methods enabled on your account.
+        const transactionBody = {
+          email: user.email,
+          amount: amountCents,
+          currency: currency,
+          reference: reference,
+          callback_url: CONFIG.PAYSTACK_CALLBACK,
+          metadata: {
+            app: CONFIG.APP_NAME,
+            productId: productId,
+            buyerUid: user.uid,
+            sellerUid: product.sellerUid,
+            paymentMode: paymentMode
+          }
+        };
+
+        if (paymentMode === "card") {
+          transactionBody.channels = ["card"];
+        }
+
+        const pr = await fetch(
+          "https://api.paystack.co/transaction/initialize",
+          {
             method: "POST",
             headers: {
               "Authorization": "Bearer " + env.PAYSTACK_SECRET_KEY,
               "Content-Type": "application/json"
             },
-            body: JSON.stringify({
-              email: user.email,
-              amount: amountCents,
-              currency: "USD",
-              reference,
-              callback_url: CONFIG.PAYSTACK_CALLBACK,
-              metadata: { app: CONFIG.APP_NAME, productId, buyerUid: user.uid, sellerUid: product.sellerUid }
-            })
-          });
-          const result = await pr.json();
-
-          if (!pr.ok || !result.status || !result.data || !result.data.authorization_url) {
-            await firebasePatch(env, "payments/" + reference, { status: "initialization_failed" });
-            throw new HttpError(result.message || "Paystack could not initialize USD payment.", 502);
+            body: JSON.stringify(transactionBody)
           }
+        );
 
-          await firebasePatch(env, "payments/" + reference, { accessCode: result.data.access_code });
-          return response({
-            success: true,
-            reference,
-            currency: "USD",
-            amount: amountCents / 100,
-            authorizationUrl: result.data.authorization_url
-          }, 200, headers);
+        let result;
+
+        try {
+          result = await pr.json();
+        } catch (e) {
+          result = {};
         }
 
-        // KES payment uses Paystack M-PESA mobile-money charge.
-        const phone = normalizeKenyanPhone(body.phone);
-        const chargeResponse = await fetch("https://api.paystack.co/charge", {
-          method: "POST",
-          headers: {
-            "Authorization": "Bearer " + env.PAYSTACK_SECRET_KEY,
-            "Content-Type": "application/json"
-          },
-          body: JSON.stringify({
-            email: user.email,
-            amount: amountCents,
-            currency: "KES",
-            reference,
-            mobile_money: { phone, provider: "mpesa" },
-            metadata: { app: CONFIG.APP_NAME, productId, buyerUid: user.uid, sellerUid: product.sellerUid }
-          })
-        });
-        const charge = await chargeResponse.json();
+        if (
+          !pr.ok ||
+          !result.status ||
+          !result.data ||
+          !result.data.authorization_url
+        ) {
+          await firebasePatch(
+            env,
+            "payments/" + reference,
+            { status: "initialization_failed" }
+          );
 
-        if (!chargeResponse.ok || !charge.status || !charge.data) {
-          await firebasePatch(env, "payments/" + reference, { status: "initialization_failed" });
-          throw new HttpError(charge.message || "Could not start M-PESA payment.", 502);
+          throw new HttpError(
+            result.message || "Paystack could not initialize checkout.",
+            502
+          );
         }
 
-        await firebasePatch(env, "payments/" + reference, {
-          chargeStatus: charge.data.status || "",
-          displayText: charge.data.display_text || ""
-        });
+        await firebasePatch(
+          env,
+          "payments/" + reference,
+          {
+            accessCode: result.data.access_code || "",
+            checkoutInitializedAt: Date.now()
+          }
+        );
 
         return response({
           success: true,
-          reference,
-          currency: "KES",
+          reference: reference,
+          currency: currency,
           amount: amountCents / 100,
-          exchangeRate,
-          paymentType: "mpesa_stk",
-          chargeStatus: charge.data.status || "",
-          displayText: charge.data.display_text || "Check your phone and complete the M-PESA prompt."
+          exchangeRate: exchangeRate,
+          paymentMode: paymentMode,
+          paymentType: "paystack_hosted",
+          authorizationUrl: result.data.authorization_url
         }, 200, headers);
       }
 
@@ -1653,5 +1688,3 @@ function toHex(bytes) {
     return b.toString(16).padStart(2, "0");
   }).join("");
 }
-
-
