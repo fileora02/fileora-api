@@ -32,7 +32,7 @@
 
 const CONFIG = {
   APP_NAME: "FILEORA",
-  ADMIN_EMAIL: "brianyt945@gmail.com",
+  ADMIN_EMAIL: "fileorasupprt@gmail.com",
   COMMISSION_PERCENT: 15,
   SELLER_PERCENT: 85,
   MIN_WITHDRAWAL_CENTS: 200,
