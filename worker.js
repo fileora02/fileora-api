@@ -6,7 +6,7 @@
 // - Firebase-authenticated API
 // - USD/KES Paystack checkout
 // - 15% platform commission / 85% seller earnings
-// - Separate seller and platform wallets
+// - One USD-denominated seller wallet; platform wallet retains separate USD/KES balances
 // - Idempotent commission credits and historical reconciliation
 // - Seller withdrawals and admin platform payouts
 // - Paystack webhook settlement, failure and reversal handling
@@ -399,20 +399,22 @@ async function updateWalletOnce(env, uid, operationId, currency, change) {
     const wallet = snap.value || {};
     const processed = wallet.processedOperations || {};
     if (processed[operationId]) return wallet;
-    const suffix = currency === "USD" ? "UsdCents" : "KesCents";
+
+    // Seller wallet is always USD. Convert any legacy KES balances once.
+    const rate = await getUsdKesRate();
+    const legacyAvailable = Math.round(Number(wallet.availableKesCents || 0) / rate);
+    const legacyReserved = Math.round(Number(wallet.reservedKesCents || 0) / rate);
+    const legacyPaid = Math.round(Number(wallet.paidKesCents || 0) / rate);
     const next = Object.assign({}, wallet, {
-      available: Number(wallet.available || 0),
-      reserved: Number(wallet.reserved || 0),
-      paid: Number(wallet.paid || 0),
-      availableUsdCents: Number(wallet.availableUsdCents || 0),
-      reservedUsdCents: Number(wallet.reservedUsdCents || 0),
-      paidUsdCents: Number(wallet.paidUsdCents || 0),
-      availableKesCents: Number(wallet.availableKesCents || 0),
-      reservedKesCents: Number(wallet.reservedKesCents || 0),
-      paidKesCents: Number(wallet.paidKesCents || 0),
-      processedOperations: Object.assign({}, processed)
+      availableUsdCents: Number(wallet.availableUsdCents || 0) + legacyAvailable,
+      reservedUsdCents: Number(wallet.reservedUsdCents || 0) + legacyReserved,
+      paidUsdCents: Number(wallet.paidUsdCents || 0) + legacyPaid,
+      availableKesCents: 0, reservedKesCents: 0, paidKesCents: 0,
+      walletCurrency: "USD",
+      processedOperations: Object.assign({}, processed),
+      updatedAt: now()
     });
-    for (const key of ["available" + suffix, "reserved" + suffix, "paid" + suffix]) {
+    for (const key of ["availableUsdCents", "reservedUsdCents", "paidUsdCents"]) {
       next[key] += Number(change[key] || 0);
       if (!Number.isSafeInteger(next[key]) || next[key] < 0) throw new HttpError(409, "Seller wallet balance conflict.");
     }
@@ -561,8 +563,16 @@ async function verifyAndCompletePayment(env, reference, user) {
   const gross = Number(payment.amountCents);
   const commission = Math.round(gross * CONFIG.COMMISSION_PERCENT / 100);
   const sellerNet = gross - commission;
-  await updateWalletOnce(env, payment.sellerUid, "seller_sale_" + reference, payment.currency, {
-    ["available" + (payment.currency === "USD" ? "UsdCents" : "KesCents")]: sellerNet
+  const paymentRate = payment.currency === "KES"
+    ? Number(payment.exchangeRate || await getUsdKesRate()) : 1;
+  if (!Number.isFinite(paymentRate) || paymentRate <= 0) {
+    throw new HttpError(502, "A valid exchange rate is unavailable for wallet settlement.");
+  }
+  const grossUsdCents = payment.currency === "USD" ? gross : Math.round(gross / paymentRate);
+  const commissionUsdCents = Math.round(grossUsdCents * CONFIG.COMMISSION_PERCENT / 100);
+  const sellerNetUsdCents = grossUsdCents - commissionUsdCents;
+  await updateWalletOnce(env, payment.sellerUid, "seller_sale_" + reference, "USD", {
+    availableUsdCents: sellerNetUsdCents
   });
   await updatePlatformWalletOnce(env, "commission_" + reference, payment.currency, {
     ["available" + (payment.currency === "USD" ? "UsdCents" : "KesCents")]: commission
@@ -578,13 +588,18 @@ async function verifyAndCompletePayment(env, reference, user) {
     reference, productId: payment.productId, buyerUid: payment.buyerUid,
     sellerUid: payment.sellerUid, currency: payment.currency,
     grossCents: gross, commissionCents: commission, sellerNetCents: sellerNet,
+    grossUsdCents, commissionUsdCents, sellerNetUsdCents,
+    walletExchangeRate: paymentRate,
     createdAt: payment.createdAt || now(), creditedAt: now()
   });
   await firebasePatch(env, "payments/" + reference, {
     status: "paid", paidAt: now(), commissionCents: commission,
-    sellerNetCents: sellerNet, paystackTransactionId: verified.id || null
+    sellerNetCents: sellerNet, grossUsdCents, commissionUsdCents,
+    sellerNetUsdCents, walletExchangeRate: paymentRate,
+    paystackTransactionId: verified.id || null
   });
-  return Object.assign({}, payment, { status: "paid", commissionCents: commission, sellerNetCents: sellerNet });
+  return Object.assign({}, payment, { status: "paid", commissionCents: commission,
+    sellerNetCents: sellerNet, grossUsdCents, commissionUsdCents, sellerNetUsdCents });
 }
 
 async function handlePaystackWebhook(env, event) {
@@ -774,13 +789,16 @@ async function submitReview(env, user, body) {
 
 async function getSellerEarnings(env, uid) {
   const wallet = await firebaseGet(env, "sellerWallets/" + uid) || {};
+  const rate = await getUsdKesRate();
+  const availableUsdCents = Number(wallet.availableUsdCents || 0) + Math.round(Number(wallet.availableKesCents || 0) / rate);
+  const reservedUsdCents = Number(wallet.reservedUsdCents || 0) + Math.round(Number(wallet.reservedKesCents || 0) / rate);
+  const paidUsdCents = Number(wallet.paidUsdCents || 0) + Math.round(Number(wallet.paidKesCents || 0) / rate);
   return {
-    availableUsdCents: Number(wallet.availableUsdCents || 0),
-    reservedUsdCents: Number(wallet.reservedUsdCents || 0),
-    paidUsdCents: Number(wallet.paidUsdCents || 0),
-    availableKesCents: Number(wallet.availableKesCents || 0),
-    reservedKesCents: Number(wallet.reservedKesCents || 0),
-    paidKesCents: Number(wallet.paidKesCents || 0)
+    currency: "USD", walletCurrency: "USD",
+    availableUsdCents, reservedUsdCents, paidUsdCents,
+    totalEarnedUsdCents: availableUsdCents + reservedUsdCents + paidUsdCents,
+    exchangeRateUsdKes: rate,
+    legacyKesBalancePendingMigration: Number(wallet.availableKesCents || 0) + Number(wallet.reservedKesCents || 0) + Number(wallet.paidKesCents || 0) > 0
   };
 }
 
@@ -804,46 +822,55 @@ async function saveSellerRecipient(env, user, body) {
 async function requestSellerWithdrawal(env, user, body) {
   const currency = currencyCode(body.currency);
   const amountCents = safeInteger(body.amountCents, "withdrawal amount");
-  if (amountCents < CONFIG.MIN_WITHDRAWAL_CENTS) throw new HttpError(400, "Minimum withdrawal is USD 2.00 or equivalent.");
+  const rate = await getUsdKesRate();
+  const minimumPayoutCents = currency === "USD" ? CONFIG.MIN_WITHDRAWAL_CENTS : Math.ceil(CONFIG.MIN_WITHDRAWAL_CENTS * rate);
+  if (amountCents < minimumPayoutCents) throw new HttpError(400, "Minimum withdrawal is USD 2.00 or the equivalent in KES.");
+  const walletAmountUsdCents = currency === "USD" ? amountCents : Math.round(amountCents / rate);
+  if (!Number.isSafeInteger(walletAmountUsdCents) || walletAmountUsdCents <= 0) throw new HttpError(400, "Withdrawal amount is too small after conversion.");
   const recipient = await firebaseGet(env, "payoutRecipients/" + user.uid + "/" + currency);
-  if (!recipient || !recipient.recipientCode) throw new HttpError(400, "Save a Paystack payout recipient first.");
-  const walletPath = "sellerWallets/" + user.uid;
-  const suffix = currency === "USD" ? "UsdCents" : "KesCents";
+  if (!recipient || !recipient.recipientCode) throw new HttpError(400, "Save a Paystack payout recipient for " + currency + " first.");
   const requestId = "SW_" + now() + "_" + randomId(8);
-  await reserveSellerFunds(env, user.uid, requestId, currency, amountCents);
+  await reserveSellerFunds(env, user.uid, requestId, walletAmountUsdCents);
   const record = {
     requestId, sellerUid: user.uid, sellerEmail: user.email,
-    currency, amountCents, recipientCode: recipient.recipientCode,
+    currency, amountCents, walletCurrency: "USD", walletAmountUsdCents,
+    exchangeRateUsdKes: rate, recipientCode: recipient.recipientCode,
     status: "pending", createdAt: now()
   };
   try {
     await firebasePut(env, "sellerWithdrawals/" + requestId, record);
   } catch (error) {
-    await updateWalletOnce(env, user.uid, "seller_withdrawal_create_rollback_" + requestId, currency, {
-      ["reserved" + (currency === "USD" ? "UsdCents" : "KesCents")]: -amountCents,
-      ["available" + (currency === "USD" ? "UsdCents" : "KesCents")]: amountCents
+    await updateWalletOnce(env, user.uid, "seller_withdrawal_create_rollback_" + requestId, "USD", {
+      reservedUsdCents: -walletAmountUsdCents, availableUsdCents: walletAmountUsdCents
     });
     throw error;
   }
-  return { success: true, requestId, currency, amountCents, status: "pending" };
+  return { success: true, requestId, currency, amountCents, walletAmountUsdCents, exchangeRateUsdKes: rate, status: "pending" };
 }
 
-async function reserveSellerFunds(env, uid, operationId, currency, amountCents) {
-  const suffix = currency === "USD" ? "UsdCents" : "KesCents";
+async function reserveSellerFunds(env, uid, operationId, amountUsdCents) {
   const path = "sellerWallets/" + uid;
   for (let i = 0; i < 8; i++) {
     const snap = await firebaseGetWithEtag(env, path);
     const wallet = snap.value || {};
-    const available = Number(wallet["available" + suffix] || 0);
-    if (available < amountCents) throw new HttpError(400, "Insufficient available seller balance.");
-    const next = Object.assign({}, wallet);
-    next["available" + suffix] = available - amountCents;
-    next["reserved" + suffix] = Number(wallet["reserved" + suffix] || 0) + amountCents;
-    next.processedOperations = Object.assign({}, wallet.processedOperations || {});
-    if (next.processedOperations[operationId]) return;
+    const processed = Object.assign({}, wallet.processedOperations || {});
+    if (processed[operationId]) return;
+    const rate = await getUsdKesRate();
+    const legacyAvailable = Math.round(Number(wallet.availableKesCents || 0) / rate);
+    const legacyReserved = Math.round(Number(wallet.reservedKesCents || 0) / rate);
+    const legacyPaid = Math.round(Number(wallet.paidKesCents || 0) / rate);
+    const available = Number(wallet.availableUsdCents || 0) + legacyAvailable;
+    if (available < amountUsdCents) throw new HttpError(400, "Insufficient available seller balance.");
+    const next = Object.assign({}, wallet, {
+      availableUsdCents: available - amountUsdCents,
+      reservedUsdCents: Number(wallet.reservedUsdCents || 0) + legacyReserved + amountUsdCents,
+      paidUsdCents: Number(wallet.paidUsdCents || 0) + legacyPaid,
+      availableKesCents: 0, reservedKesCents: 0, paidKesCents: 0,
+      walletCurrency: "USD", processedOperations: processed, updatedAt: now()
+    });
     next.processedOperations[operationId] = now();
     try { await firebaseConditionalPut(env, path, next, snap.etag); return; }
-    catch (e) { if (!(e.details && e.details.status === 412)) throw e; }
+    catch (e) { if (!(e instanceof HttpError) || !e.details || e.details.status !== 412) throw e; }
   }
   throw new HttpError(409, "Seller wallet is busy.");
 }
@@ -877,10 +904,14 @@ async function adminUpdateWithdrawal(env, body) {
 }
 
 async function releaseSellerFunds(env, record, operationId, paid) {
-  const suffix = record.currency === "USD" ? "UsdCents" : "KesCents";
-  await updateWalletOnce(env, record.sellerUid, operationId, record.currency, {
-    ["reserved" + suffix]: -Number(record.amountCents),
-    [(paid ? "paid" : "available") + suffix]: Number(record.amountCents)
+  const walletAmountUsdCents = Number(record.walletAmountUsdCents !== undefined
+    ? record.walletAmountUsdCents
+    : (record.currency === "USD" ? record.amountCents
+      : Math.round(Number(record.amountCents) / Number(record.exchangeRateUsdKes || await getUsdKesRate()))));
+  if (!Number.isSafeInteger(walletAmountUsdCents) || walletAmountUsdCents <= 0) throw new HttpError(409, "Withdrawal's USD wallet amount is invalid.");
+  await updateWalletOnce(env, record.sellerUid, operationId, "USD", {
+    reservedUsdCents: -walletAmountUsdCents,
+    [paid ? "paidUsdCents" : "availableUsdCents"]: walletAmountUsdCents
   });
 }
 
@@ -907,6 +938,8 @@ async function processBulkSellerWithdrawals(env, body) {
       await firebasePut(env, "paystackTransfers/" + reference, {
         type: "seller", requestId: r.requestId, sellerUid: r.sellerUid,
         currency, amountCents: Number(r.amountCents), reference,
+        walletCurrency: "USD",
+        walletAmountUsdCents: Number(r.walletAmountUsdCents || (currency === "USD" ? r.amountCents : 0)),
         status: "initiating", createdAt: now()
       });
       await firebasePatch(env, "sellerWithdrawals/" + r.requestId, {
@@ -1087,13 +1120,14 @@ async function handleTransferWebhook(env, eventName, data) {
   if (!record) return;
   if (data.amount !== undefined && Number(data.amount) !== Number(record.amountCents)) return;
   if (data.currency && String(data.currency).toUpperCase() !== String(record.currency).toUpperCase()) return;
-
   const status = String(record.status || "").toLowerCase();
-  const suffix = record.currency === "USD" ? "UsdCents" : "KesCents";
-  const amount = Number(record.amountCents);
-
+  const walletAmountUsdCents = Number(record.walletAmountUsdCents !== undefined
+    ? record.walletAmountUsdCents
+    : (record.currency === "USD" ? record.amountCents
+      : Math.round(Number(record.amountCents) / Number(record.exchangeRateUsdKes || await getUsdKesRate()))));
+  if (!Number.isSafeInteger(walletAmountUsdCents) || walletAmountUsdCents <= 0) return;
   if (eventName === "transfer.success") {
-    if (["reversed", "failed", "rejected"].includes(status)) return;
+    if (["reversed", "failed", "rejected", "paid"].includes(status)) return;
     await releaseSellerFunds(env, record, "seller_transfer_paid_" + reference, true);
     await firebasePatch(env, "sellerWithdrawals/" + seller.requestId, { status: "paid", paidAt: now() });
     await firebasePatch(env, "paystackTransfers/" + reference, { status: "success", completedAt: now() });
@@ -1103,23 +1137,20 @@ async function handleTransferWebhook(env, eventName, data) {
     await firebasePatch(env, "sellerWithdrawals/" + seller.requestId, { status: "failed", failedAt: now() });
     await firebasePatch(env, "paystackTransfers/" + reference, { status: "failed", completedAt: now() });
   } else if (eventName === "transfer.reversed") {
-    if (status === "reversed" || status === "failed" || status === "rejected") return;
+    if (["reversed", "failed", "rejected"].includes(status)) return;
     if (status === "paid") {
-      await updateWalletOnce(env, record.sellerUid, "seller_transfer_reversed_paid_" + reference, record.currency, {
-        ["paid" + suffix]: -amount,
-        ["available" + suffix]: amount
+      await updateWalletOnce(env, record.sellerUid, "seller_transfer_reversed_paid_" + reference, "USD", {
+        paidUsdCents: -walletAmountUsdCents, availableUsdCents: walletAmountUsdCents
       });
     } else {
-      await updateWalletOnce(env, record.sellerUid, "seller_transfer_reversed_reserved_" + reference, record.currency, {
-        ["reserved" + suffix]: -amount,
-        ["available" + suffix]: amount
+      await updateWalletOnce(env, record.sellerUid, "seller_transfer_reversed_reserved_" + reference, "USD", {
+        reservedUsdCents: -walletAmountUsdCents, availableUsdCents: walletAmountUsdCents
       });
     }
     await firebasePatch(env, "sellerWithdrawals/" + seller.requestId, { status: "reversed", reversedAt: now() });
     await firebasePatch(env, "paystackTransfers/" + reference, { status: "reversed", completedAt: now() });
   }
 }
-
 async function handlePlatformTransferWebhook(env, eventName, data, reference, transfer) {
   const payout = await firebaseGet(env, "platformPayouts/" + transfer.requestId);
   if (!payout) return;
