@@ -8,6 +8,8 @@
 // - 15% platform commission / 85% seller earnings
 // - One USD-denominated seller wallet; platform wallet retains separate USD/KES balances
 // - Idempotent commission credits and historical reconciliation
+// - Seller withdrawals, seller cancellation, guarded admin transitions and audit history
+// - Seller payout recipient currency/active-state verification
 // - Seller withdrawals and admin platform payouts
 // - Paystack webhook settlement, failure and reversal handling
 // - Product download and verified review endpoints
@@ -145,6 +147,11 @@ export default {
         return response(await requestSellerWithdrawal(env, user, body), 200, cors);
       }
 
+      if (path === "/api/withdrawals/cancel" && method === "POST") {
+        const body = await readBody(request);
+        return response(await cancelSellerWithdrawal(env, user, body), 200, cors);
+      }
+
       if (path === "/api/downloads/file" && method === "GET") {
         const productId = cleanId(url.searchParams.get("productId"));
         const fileIndex = Number(url.searchParams.get("fileIndex") || 0);
@@ -173,6 +180,11 @@ export default {
       if (path === "/api/admin/sellers" && method === "GET") {
         await requireAdmin(user);
         return response(await listAdminSellers(env), 200, cors);
+      }
+
+      if (path === "/api/admin/activity" && method === "GET") {
+        await requireAdmin(user);
+        return response(await listAdminActivity(env, url.searchParams.get("limit")), 200, cors);
       }
 
       if (path === "/api/admin/withdrawal" && method === "POST") {
@@ -834,6 +846,11 @@ async function requestSellerWithdrawal(env, user, body) {
   if (!Number.isSafeInteger(walletAmountUsdCents) || walletAmountUsdCents <= 0) throw new HttpError(400, "Withdrawal amount is too small after conversion.");
   const recipient = await firebaseGet(env, "payoutRecipients/" + user.uid + "/" + currency);
   if (!recipient || !recipient.recipientCode) throw new HttpError(400, "Save a Paystack payout recipient for " + currency + " first.");
+  if (String(recipient.currency || "").toUpperCase() !== currency) throw new HttpError(409, "Saved payout recipient currency does not match the withdrawal currency.");
+  const verifiedRecipient = await paystackRequest(env, "/transferrecipient/" + encodeURIComponent(recipient.recipientCode), "GET");
+  const verifiedCurrency = String(verifiedRecipient.currency || "").toUpperCase();
+  if (verifiedCurrency !== currency) throw new HttpError(409, "Paystack recipient currency does not match the requested withdrawal currency.");
+  if (verifiedRecipient.active === false) throw new HttpError(409, "This Paystack payout recipient is inactive.");
   const requestId = "SW_" + now() + "_" + randomId(8);
   await reserveSellerFunds(env, user.uid, requestId, walletAmountUsdCents);
   const record = {
@@ -973,34 +990,86 @@ async function adminUpdateWithdrawal(env, body) {
   const id = cleanId(body.requestId);
   const action = String(body.action || "").toLowerCase();
   if (!id || !["approve", "reject", "paid"].includes(action)) throw new HttpError(400, "Invalid withdrawal action.");
-  const record = await firebaseGet(env, "sellerWithdrawals/" + id);
+  const path = "sellerWithdrawals/" + id;
+  const snap = await firebaseGetWithEtag(env, path);
+  const record = snap.value;
   if (!record) throw new HttpError(404, "Withdrawal not found.");
-  if (action === "reject") {
-    if (!["pending", "approved"].includes(record.status)) {
-      throw new HttpError(409, "Only pending or approved withdrawals can be rejected.");
+  const before = String(record.status || "").toLowerCase();
+  const actor = CONFIG.ADMIN_EMAIL;
+
+  if (action === "approve") {
+    if (before !== "pending") throw new HttpError(409, "Only pending withdrawals can be approved.");
+    const next = Object.assign({}, record, { status: "approved", approvedAt: now(), updatedAt: now() });
+    try { await firebaseConditionalPut(env, path, next, snap.etag); }
+    catch (_) { throw new HttpError(409, "Withdrawal changed while you were approving it. Refresh and try again."); }
+  } else if (action === "reject") {
+    if (before === "rejected") throw new HttpError(409, "This withdrawal has already been rejected.");
+    if (!["pending", "approved", "rejecting"].includes(before)) throw new HttpError(409, "Only pending or approved withdrawals can be rejected.");
+    if (before !== "rejecting") {
+      const claim = Object.assign({}, record, { status: "rejecting", rejectionStartedAt: now(), updatedAt: now() });
+      try { await firebaseConditionalPut(env, path, claim, snap.etag); }
+      catch (_) { throw new HttpError(409, "Withdrawal changed while you were rejecting it. Refresh and try again."); }
     }
-
-    // Return the reserved USD wallet amount to the seller. The operation ID
-    // makes this refund idempotent, so retries cannot credit the seller twice.
-    const refundAmountUsdCents = await getWithdrawalWalletAmountUsdCents(record);
+    const amount = await getWithdrawalWalletAmountUsdCents(record);
     await releaseSellerFunds(env, record, "seller_reject_" + id, false);
-
-    await firebasePatch(env, "sellerWithdrawals/" + id, {
-      status: "rejected",
-      rejectedAt: now(),
-      updatedAt: now(),
+    await firebasePatch(env, path, {
+      status: "rejected", rejectedAt: now(), updatedAt: now(),
       adminNote: String(body.note || "").slice(0, 500),
-      walletRefundedUsdCents: refundAmountUsdCents
+      walletRefundedUsdCents: amount
     });
-  } else if (action === "approve") {
-    if (record.status !== "pending") throw new HttpError(409, "Only pending withdrawals can be approved.");
-    await firebasePatch(env, "sellerWithdrawals/" + id, { status: "approved", approvedAt: now() });
   } else {
-    if (record.status !== "approved") throw new HttpError(409, "Only approved withdrawals can be marked as manually paid.");
+    if (before === "paid") throw new HttpError(409, "This withdrawal is already marked as paid.");
+    if (!["approved", "paying"].includes(before)) throw new HttpError(409, "Only approved withdrawals can be marked as manually paid.");
+    if (before !== "paying") {
+      const claim = Object.assign({}, record, { status: "paying", paymentStartedAt: now(), updatedAt: now() });
+      try { await firebaseConditionalPut(env, path, claim, snap.etag); }
+      catch (_) { throw new HttpError(409, "Withdrawal changed while you were marking it paid. Refresh and try again."); }
+    }
     await releaseSellerFunds(env, record, "seller_manual_paid_" + id, true);
-    await firebasePatch(env, "sellerWithdrawals/" + id, { status: "paid", paidAt: now(), paymentMethod: "manual" });
+    await firebasePatch(env, path, { status: "paid", paidAt: now(), updatedAt: now(), paymentMethod: "manual" });
   }
+
+  await writeAdminActivity(env, {
+    action: "seller_withdrawal_" + action, requestId: id,
+    sellerUid: record.sellerUid || "", previousStatus: before,
+    finalStatus: action === "approve" ? "approved" : (action === "reject" ? "rejected" : "paid"),
+    note: String(body.note || "").slice(0, 500), actorEmail: actor
+  });
   return { success: true, requestId: id, action };
+}
+
+async function cancelSellerWithdrawal(env, user, body) {
+  const id = cleanId(body.requestId);
+  if (!id) throw new HttpError(400, "Withdrawal request ID is required.");
+  const path = "sellerWithdrawals/" + id;
+  const snap = await firebaseGetWithEtag(env, path);
+  const record = snap.value;
+  if (!record || record.sellerUid !== user.uid) throw new HttpError(404, "Withdrawal not found.");
+  const status = String(record.status || "").toLowerCase();
+  if (status === "cancelled") throw new HttpError(409, "This withdrawal is already cancelled.");
+  if (!["pending", "cancelling"].includes(status)) throw new HttpError(409, "Only pending withdrawals can be cancelled.");
+  if (status !== "cancelling") {
+    const claim = Object.assign({}, record, { status: "cancelling", cancellationStartedAt: now(), updatedAt: now() });
+    try { await firebaseConditionalPut(env, path, claim, snap.etag); }
+    catch (_) { throw new HttpError(409, "Withdrawal status changed. Refresh and try again."); }
+  }
+  const amount = await getWithdrawalWalletAmountUsdCents(record);
+  await releaseSellerFunds(env, record, "seller_cancel_" + id, false);
+  await firebasePatch(env, path, { status: "cancelled", cancelledAt: now(), updatedAt: now(), walletRefundedUsdCents: amount });
+  return { success: true, requestId: id, status: "cancelled", walletRefundedUsdCents: amount };
+}
+
+async function writeAdminActivity(env, item) {
+  const id = "ADM_" + now() + "_" + randomId(6);
+  await firebasePut(env, "adminActivity/" + id, Object.assign({ id, createdAt: now() }, item));
+}
+
+async function listAdminActivity(env, requestedLimit) {
+  const all = await firebaseGet(env, "adminActivity") || {};
+  const limit = Math.max(1, Math.min(200, Number(requestedLimit) || 50));
+  const items = Object.keys(all).map(id => all[id]).filter(Boolean)
+    .sort((a, b) => Number(b.createdAt || 0) - Number(a.createdAt || 0)).slice(0, limit);
+  return { count: items.length, activity: items };
 }
 
 async function getWithdrawalWalletAmountUsdCents(record) {
