@@ -822,18 +822,51 @@ async function getSellerEarnings(env, uid) {
 async function saveSellerRecipient(env, user, body) {
   const currency = currencyCode(body.currency);
   const method = String(body.method || "").toLowerCase();
-  if (currency === "KES" && method !== "mpesa" && method !== "bank") throw new HttpError(400, "KES recipient method must be mpesa or bank.");
+  const accountName = String(body.accountName || "").trim().replace(/\s+/g, " ").slice(0, 120);
+  const accountNumber = String(body.accountNumber || "").trim().replace(/[\s-]/g, "");
+  const bankCode = String(body.bankCode || "").trim().toUpperCase();
+
+  if (accountName.length < 2) throw new HttpError(400, "Enter the account holder's full name.");
+  if (!/^[-+0-9]{6,30}$/.test(accountNumber)) throw new HttpError(400, "Enter a valid account number or mobile number.");
+  if (currency === "KES" && method !== "mpesa" && method !== "bank") throw new HttpError(400, "Choose M-Pesa or bank account.");
   if (currency === "USD" && method !== "bank") throw new HttpError(400, "USD withdrawals require a bank recipient.");
-  const recipientCode = String(body.recipientCode || "").trim();
-  if (!recipientCode) throw new HttpError(400, "Paystack recipient code is required.");
+  if (method === "mpesa" && currency !== "KES") throw new HttpError(400, "M-Pesa recipients must use KES.");
+  if (method === "mpesa" && !/^0[17][0-9]{8}$|^254[17][0-9]{8}$/.test(accountNumber)) {
+    throw new HttpError(400, "Enter a Kenyan M-Pesa number, for example 0712345678.");
+  }
+  if (method === "bank" && !bankCode) throw new HttpError(400, "Enter the Paystack bank code for this account.");
+
+  // Recipient creation happens on the Worker so the Paystack secret never reaches Android.
+  // Kenya bank recipients use KE-PSS; individual M-Pesa recipients use mobile_money.
+  const payload = {
+    type: method === "mpesa" ? "mobile_money" : "kepss",
+    name: accountName,
+    account_number: accountNumber,
+    bank_code: method === "mpesa" ? "MPESA" : bankCode,
+    currency
+  };
+  const created = await paystackRequest(env, "/transferrecipient", "POST", payload);
+  const recipientCode = String(created.recipient_code || "").trim();
+  const createdCurrency = String(created.currency || currency).toUpperCase();
+  if (!recipientCode || createdCurrency !== currency || created.active === false) {
+    throw new HttpError(502, "Paystack did not return an active recipient for the selected currency.");
+  }
+
+  const maskedAccount = accountNumber.length <= 4
+    ? accountNumber
+    : "••••" + accountNumber.slice(-4);
   const record = {
     currency, method, recipientCode,
-    accountName: String(body.accountName || "").slice(0, 120),
-    maskedAccount: String(body.maskedAccount || "").slice(0, 80),
+    accountName: String(created.name || accountName).slice(0, 120),
+    maskedAccount,
+    bankCode: payload.bank_code,
+    paystackType: payload.type,
+    active: true,
     updatedAt: now()
   };
   await firebasePut(env, "payoutRecipients/" + user.uid + "/" + currency, record);
-  return { saved: true, currency, method, maskedAccount: record.maskedAccount };
+  return { saved: true, currency, method, accountName: record.accountName,
+    maskedAccount: record.maskedAccount, recipientCode };
 }
 
 async function requestSellerWithdrawal(env, user, body) {
