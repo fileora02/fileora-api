@@ -14,6 +14,7 @@
 // - Paystack webhook settlement, failure and reversal handling
 // - Product download and verified review endpoints
 // - Admin Paystack transfer verification/reconciliation endpoints
+// - Safe Paystack transfer error diagnostics (HTTP status + provider message)
 //
 // Admin transfer recovery:
 // GET  /api/admin/transfers/checking
@@ -1170,17 +1171,43 @@ async function processBulkSellerWithdrawals(env, body) {
       // A timeout or network error does not prove Paystack rejected the bulk transfer.
       // Keep each withdrawal reserved and mark it for verification; never retry by
       // creating another transfer until the existing reference is reconciled.
+      // Preserve Paystack's safe diagnostic fields so an admin can see the actual
+      // rejection reason instead of only the generic wrapper message.
+      const details = e && e.details && typeof e.details === "object" ? e.details : {};
+      const httpStatusValue = Number(details.status || 0);
+      const paystackHttpStatus = Number.isFinite(httpStatusValue) && httpStatusValue > 0
+        ? httpStatusValue
+        : null;
+      let paystackMessage = String(details.message || "").replace(/\s+/g, " ").trim();
+      paystackMessage = paystackMessage.slice(0, 300);
+      const transferError = String(e && e.message ? e.message : "Transfer request failed.")
+        .replace(/\s+/g, " ").slice(0, 200);
+      // Never persist request headers, secret keys, or the full error object.
       for (const r of list) {
         const ref = makeTransferReference("fileora_seller_", r.requestId);
         await firebasePatch(env, "sellerWithdrawals/" + r.requestId, {
           status: "checking", transferReference: ref,
-          transferError: e.message, updatedAt: now()
+          transferError,
+          paystackHttpStatus,
+          paystackMessage: paystackMessage || null,
+          updatedAt: now()
         });
         await firebasePatch(env, "paystackTransfers/" + ref, {
-          status: "checking", error: e.message, updatedAt: now()
+          status: "checking",
+          error: transferError,
+          paystackHttpStatus,
+          paystackMessage: paystackMessage || null,
+          updatedAt: now()
         });
       }
-      results.push({ currency, accepted: false, status: "checking", error: e.message });
+      results.push({
+        currency,
+        accepted: false,
+        status: "checking",
+        error: transferError,
+        paystackHttpStatus,
+        paystackMessage: paystackMessage || null
+      });
     }
   }
   return { results };
