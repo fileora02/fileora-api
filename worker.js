@@ -170,6 +170,11 @@ export default {
         return response(await listAdminWithdrawals(env), 200, cors);
       }
 
+      if (path === "/api/admin/sellers" && method === "GET") {
+        await requireAdmin(user);
+        return response(await listAdminSellers(env), 200, cors);
+      }
+
       if (path === "/api/admin/withdrawal" && method === "POST") {
         await requireAdmin(user);
         const body = await readBody(request);
@@ -880,6 +885,90 @@ async function listAdminWithdrawals(env) {
   return Object.keys(all).map(id => all[id]).sort((a, b) => Number(b.createdAt || 0) - Number(a.createdAt || 0));
 }
 
+// Admin-only overview of sellers and their unified USD wallets.
+async function listAdminSellers(env) {
+  const users = await firebaseGet(env, "users") || {};
+  const wallets = await firebaseGet(env, "sellerWallets") || {};
+  const payments = await firebaseGet(env, "payments") || {};
+  const withdrawals = await firebaseGet(env, "sellerWithdrawals") || {};
+  const salesBySeller = {};
+  const withdrawalsBySeller = {};
+
+  for (const reference of Object.keys(payments)) {
+    const p = payments[reference] || {};
+    if (!p.sellerUid || p.status !== "paid") continue;
+    const uid = String(p.sellerUid);
+    if (!salesBySeller[uid]) salesBySeller[uid] = {
+      paidOrders: 0, grossUsdCents: 0, sellerNetUsdCents: 0
+    };
+    const sales = salesBySeller[uid];
+    sales.paidOrders++;
+    const currency = String(p.currency || "USD").toUpperCase();
+    const fx = Number(p.walletExchangeRate || p.exchangeRate || 0);
+    const grossUsd = p.grossUsdCents !== undefined
+      ? Number(p.grossUsdCents)
+      : (currency === "USD" ? Number(p.amountCents || 0)
+        : (fx > 0 ? Math.round(Number(p.amountCents || 0) / fx) : 0));
+    const sellerNetUsd = p.sellerNetUsdCents !== undefined
+      ? Number(p.sellerNetUsdCents)
+      : (currency === "USD" ? Number(p.sellerNetCents || 0)
+        : (fx > 0 ? Math.round(Number(p.sellerNetCents || 0) / fx) : 0));
+    sales.grossUsdCents += grossUsd;
+    sales.sellerNetUsdCents += sellerNetUsd;
+  }
+
+  for (const requestId of Object.keys(withdrawals)) {
+    const w = withdrawals[requestId] || {};
+    const uid = String(w.sellerUid || "");
+    if (!uid) continue;
+    if (!withdrawalsBySeller[uid]) withdrawalsBySeller[uid] = {
+      pendingWithdrawals: 0, completedWithdrawals: 0, withdrawalCount: 0
+    };
+    const stats = withdrawalsBySeller[uid];
+    stats.withdrawalCount++;
+    const status = String(w.status || "").toLowerCase();
+    if (["pending", "approved", "processing", "checking"].includes(status)) stats.pendingWithdrawals++;
+    if (["paid", "success", "completed"].includes(status)) stats.completedWithdrawals++;
+  }
+
+  const ids = new Set([
+    ...Object.keys(wallets), ...Object.keys(salesBySeller), ...Object.keys(withdrawalsBySeller)
+  ]);
+  const sellers = [];
+  for (const uid of ids) {
+    const user = users[uid] || {};
+    const wallet = wallets[uid] || {};
+    const sales = salesBySeller[uid] || { paidOrders: 0, grossUsdCents: 0, sellerNetUsdCents: 0 };
+    const withdrawalStats = withdrawalsBySeller[uid] || {
+      pendingWithdrawals: 0, completedWithdrawals: 0, withdrawalCount: 0
+    };
+    const availableUsdCents = Number(wallet.availableUsdCents || 0);
+    const reservedUsdCents = Number(wallet.reservedUsdCents || 0);
+    const paidUsdCents = Number(wallet.paidUsdCents || 0);
+    const legacyKesBalancePendingMigration =
+      Number(wallet.availableKesCents || 0) + Number(wallet.reservedKesCents || 0) +
+      Number(wallet.paidKesCents || 0) > 0;
+
+    sellers.push({
+      uid,
+      name: String(user.name || user.fullName || user.displayName || ""),
+      email: String(user.email || ""),
+      availableUsdCents, reservedUsdCents, paidUsdCents,
+      totalEarnedUsdCents: availableUsdCents + reservedUsdCents + paidUsdCents,
+      paidOrders: sales.paidOrders,
+      totalSales: sales.paidOrders,
+      grossUsdCents: sales.grossUsdCents,
+      sellerNetUsdCents: sales.sellerNetUsdCents,
+      pendingWithdrawals: withdrawalStats.pendingWithdrawals,
+      completedWithdrawals: withdrawalStats.completedWithdrawals,
+      withdrawalCount: withdrawalStats.withdrawalCount,
+      legacyKesBalancePendingMigration
+    });
+  }
+  sellers.sort((a, b) => b.totalEarnedUsdCents - a.totalEarnedUsdCents);
+  return { count: sellers.length, sellers };
+}
+
 async function adminUpdateWithdrawal(env, body) {
   const id = cleanId(body.requestId);
   const action = String(body.action || "").toLowerCase();
@@ -890,8 +979,19 @@ async function adminUpdateWithdrawal(env, body) {
     if (!["pending", "approved"].includes(record.status)) {
       throw new HttpError(409, "Only pending or approved withdrawals can be rejected.");
     }
+
+    // Return the reserved USD wallet amount to the seller. The operation ID
+    // makes this refund idempotent, so retries cannot credit the seller twice.
+    const refundAmountUsdCents = await getWithdrawalWalletAmountUsdCents(record);
     await releaseSellerFunds(env, record, "seller_reject_" + id, false);
-    await firebasePatch(env, "sellerWithdrawals/" + id, { status: "rejected", updatedAt: now(), adminNote: String(body.note || "") });
+
+    await firebasePatch(env, "sellerWithdrawals/" + id, {
+      status: "rejected",
+      rejectedAt: now(),
+      updatedAt: now(),
+      adminNote: String(body.note || "").slice(0, 500),
+      walletRefundedUsdCents: refundAmountUsdCents
+    });
   } else if (action === "approve") {
     if (record.status !== "pending") throw new HttpError(409, "Only pending withdrawals can be approved.");
     await firebasePatch(env, "sellerWithdrawals/" + id, { status: "approved", approvedAt: now() });
@@ -903,13 +1003,28 @@ async function adminUpdateWithdrawal(env, body) {
   return { success: true, requestId: id, action };
 }
 
+async function getWithdrawalWalletAmountUsdCents(record) {
+  let value;
+  if (record.walletAmountUsdCents !== undefined) {
+    value = Number(record.walletAmountUsdCents);
+  } else if (String(record.currency || "USD").toUpperCase() === "USD") {
+    value = Number(record.amountCents);
+  } else {
+    const rate = Number(record.exchangeRateUsdKes || await getUsdKesRate());
+    if (!Number.isFinite(rate) || rate <= 0) {
+      throw new HttpError(409, "Withdrawal exchange rate is invalid.");
+    }
+    value = Math.round(Number(record.amountCents) / rate);
+  }
+  if (!Number.isSafeInteger(value) || value <= 0) {
+    throw new HttpError(409, "Withdrawal's USD wallet amount is invalid.");
+  }
+  return value;
+}
+
 async function releaseSellerFunds(env, record, operationId, paid) {
-  const walletAmountUsdCents = Number(record.walletAmountUsdCents !== undefined
-    ? record.walletAmountUsdCents
-    : (record.currency === "USD" ? record.amountCents
-      : Math.round(Number(record.amountCents) / Number(record.exchangeRateUsdKes || await getUsdKesRate()))));
-  if (!Number.isSafeInteger(walletAmountUsdCents) || walletAmountUsdCents <= 0) throw new HttpError(409, "Withdrawal's USD wallet amount is invalid.");
-  await updateWalletOnce(env, record.sellerUid, operationId, "USD", {
+  const walletAmountUsdCents = await getWithdrawalWalletAmountUsdCents(record);
+  return await updateWalletOnce(env, record.sellerUid, operationId, "USD", {
     reservedUsdCents: -walletAmountUsdCents,
     [paid ? "paidUsdCents" : "availableUsdCents"]: walletAmountUsdCents
   });
