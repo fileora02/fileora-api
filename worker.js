@@ -121,9 +121,27 @@ export default {
         return response(await verifyAndCompletePayment(env, body.reference, user), 200, cors);
       }
 
+      // Private custom-offer checkout. Amount and currency are read from the
+      // saved offer, never trusted from the Android client.
+      if (method === "POST" && path === "/api/private-offers/payments/initialize") {
+        const body = await readBody(request);
+        return response(await initializePrivateOfferPayment(env, user, body), 200, cors);
+      }
+
+      if (method === "POST" && path === "/api/private-offers/payments/verify") {
+        const body = await readBody(request);
+        const reference = cleanId(body.reference);
+        if (!reference) throw new HttpError(400, "Payment reference is required.");
+        const payment = await firebaseGet(env, "payments/" + reference);
+        if (!payment || payment.buyerUid !== user.uid || payment.type !== "private_offer") {
+          throw new HttpError(404, "Private-offer payment not found.");
+        }
+        return response(await verifyAndCompletePrivateOfferPayment(env, reference, user), 200, cors);
+      }
+
       if (method === "POST" && path === "/api/files/upload") {
-        const file = await uploadFile(env, user, request);
-        return response({ success: true, file: file }, 200, cors);
+        const body = await readBody(request, CONFIG.MAX_UPLOAD_BODY_SIZE);
+        return response(await uploadFile(env, user, body), 200, cors);
       }
 
       if (method === "GET" && path === "/api/seller/orders") {
@@ -565,12 +583,164 @@ async function initializePayment(env, user, body) {
   return { reference, authorizationUrl: init.authorization_url, accessCode: init.access_code, amount: amountCents / 100, currency };
 }
 
+async function initializePrivateOfferPayment(env, user, body) {
+  const offerId = cleanId(body.offerId);
+  if (!offerId) throw new HttpError(400, "Private offer ID is required.");
+
+  const offer = await firebaseGet(env, "privateOffers/" + offerId);
+  if (!offer) throw new HttpError(404, "Private offer not found.");
+  if (String(offer.buyerUid || "") !== user.uid) throw new HttpError(403, "This offer does not belong to your account.");
+  const sellerUid = cleanId(offer.sellerUid);
+  if (!sellerUid || sellerUid === user.uid) throw new HttpError(400, "Invalid private-offer seller.");
+
+  const status = String(offer.status || "").toLowerCase();
+  if (status === "paid" || status === "accepted" || status === "completed") {
+    const existingOrder = await firebaseGet(env, "privateOrders/" + offerId);
+    if (existingOrder && existingOrder.status === "paid") {
+      return { success: true, alreadyPaid: true, offerId, order: existingOrder };
+    }
+    throw new HttpError(409, "This private offer is no longer awaiting payment.");
+  }
+  if (status !== "pending_payment") throw new HttpError(409, "This private offer is not available for payment.");
+
+  const currency = currencyCode(offer.currency || "USD");
+  const amount = Number(offer.amount);
+  if (!Number.isFinite(amount) || amount <= 0 || amount > 100000000) {
+    throw new HttpError(400, "The saved private-offer amount is invalid.");
+  }
+  const amountCents = Math.round(amount * 100);
+  if (!Number.isSafeInteger(amountCents) || amountCents <= 0) throw new HttpError(400, "Invalid private-offer amount.");
+
+  const reference = "FILEORA_PO_" + user.uid.slice(0, 8) + "_" + now() + "_" + randomId(8);
+  const payment = {
+    type: "private_offer", reference, offerId,
+    buyerUid: user.uid, buyerEmail: user.email, sellerUid,
+    offerTitle: String(offer.title || "Private order").slice(0, 180),
+    currency, amountCents, amount: amountCents / 100,
+    exchangeRate: currency === "KES" ? await getUsdKesRate() : 1,
+    commissionPercent: CONFIG.COMMISSION_PERCENT,
+    sellerPercent: CONFIG.SELLER_PERCENT,
+    status: "pending", createdAt: now()
+  };
+  await firebasePut(env, "payments/" + reference, payment);
+
+  if (currency === "USD") {
+    const init = await paystackRequest(env, "/transaction/initialize", "POST", {
+      email: user.email, amount: amountCents, currency: "USD", reference,
+      callback_url: CONFIG.PAYSTACK_CALLBACK,
+      metadata: { app: CONFIG.APP_NAME, type: "private_offer", offerId, buyerUid: user.uid, sellerUid }
+    });
+    if (!init.authorization_url) throw new HttpError(502, "Paystack did not return a checkout URL.");
+    await firebasePatch(env, "payments/" + reference, {
+      authorizationUrl: init.authorization_url, accessCode: init.access_code || null, paystackId: init.id || null
+    });
+    return { success: true, reference, offerId, authorizationUrl: init.authorization_url, accessCode: init.access_code || "", amount: amountCents / 100, currency };
+  }
+
+  const phone = normalizePrivateOfferPhone(body.phone);
+  const charge = await paystackRequest(env, "/charge", "POST", {
+    email: user.email, amount: amountCents, currency: "KES", reference,
+    mobile_money: { phone, provider: "mpesa" },
+    metadata: { app: CONFIG.APP_NAME, type: "private_offer", offerId, buyerUid: user.uid, sellerUid }
+  });
+  await firebasePatch(env, "payments/" + reference, {
+    chargeStatus: charge.status || "", displayText: charge.display_text || "Check your phone and complete the M-PESA prompt."
+  });
+  return { success: true, reference, offerId, currency, amount: amountCents / 100,
+    paymentType: "mpesa_stk", chargeStatus: charge.status || "",
+    displayText: charge.display_text || "Check your phone and complete the M-PESA prompt." };
+}
+
+function normalizePrivateOfferPhone(value) {
+  let phone = String(value || "").replace(/[\\s()+-]/g, "");
+  if (/^0[17][0-9]{8}$/.test(phone)) phone = "254" + phone.substring(1);
+  if (!/^254[17][0-9]{8}$/.test(phone)) throw new HttpError(400, "Enter a valid Kenyan M-PESA number, for example 0712345678.");
+  return "+" + phone;
+}
+
+async function verifyAndCompletePrivateOfferPayment(env, reference, user) {
+  reference = cleanId(reference);
+  if (!reference) throw new HttpError(400, "Invalid payment reference.");
+  const payment = await firebaseGet(env, "payments/" + reference);
+  if (!payment || payment.type !== "private_offer") throw new HttpError(404, "Private-offer payment not found.");
+  if (user && payment.buyerUid !== user.uid) throw new HttpError(403, "This payment does not belong to you.");
+  if (payment.status === "paid") return payment;
+
+  const offerId = cleanId(payment.offerId);
+  if (!offerId) throw new HttpError(409, "Payment is missing its offer reference.");
+  const offer = await firebaseGet(env, "privateOffers/" + offerId);
+  if (!offer || offer.buyerUid !== payment.buyerUid || offer.sellerUid !== payment.sellerUid) {
+    throw new HttpError(409, "The saved private offer no longer matches this payment.");
+  }
+
+  const verified = await paystackRequest(env, "/transaction/verify/" + encodeURIComponent(reference), "GET");
+  if (!verified || verified.status !== "success") throw new HttpError(402, "Payment has not been completed.");
+  if (Number(verified.amount) !== Number(payment.amountCents) || String(verified.currency || "").toUpperCase() !== payment.currency) {
+    throw new HttpError(409, "Paystack amount or currency does not match the private offer.");
+  }
+  if (String(verified.reference || "") !== reference) throw new HttpError(409, "Payment reference mismatch.");
+
+  const gross = Number(payment.amountCents);
+  const commission = Math.round(gross * CONFIG.COMMISSION_PERCENT / 100);
+  const sellerNet = gross - commission;
+  const paymentRate = payment.currency === "KES" ? Number(payment.exchangeRate || await getUsdKesRate()) : 1;
+  if (!Number.isFinite(paymentRate) || paymentRate <= 0) throw new HttpError(502, "A valid exchange rate is unavailable for wallet settlement.");
+  const grossUsdCents = payment.currency === "USD" ? gross : Math.round(gross / paymentRate);
+  const commissionUsdCents = Math.round(grossUsdCents * CONFIG.COMMISSION_PERCENT / 100);
+  const sellerNetUsdCents = grossUsdCents - commissionUsdCents;
+
+  await updateWalletOnce(env, payment.sellerUid, "private_offer_sale_" + reference, "USD", {
+    availableUsdCents: sellerNetUsdCents
+  });
+  await updatePlatformWalletOnce(env, "private_offer_commission_" + reference, payment.currency, {
+    ["available" + (payment.currency === "USD" ? "UsdCents" : "KesCents")]: commission
+  });
+
+  const paidAt = now();
+  const order = {
+    orderId: offerId, offerId, requestId: offer.requestId || "",
+    paymentReference: reference, buyerUid: payment.buyerUid, sellerUid: payment.sellerUid,
+    title: offer.title || payment.offerTitle || "Private order",
+    description: offer.description || "", amount: Number(payment.amountCents) / 100,
+    amountCents: gross, currency: payment.currency,
+    commissionCents: commission, sellerNetCents: sellerNet,
+    grossUsdCents, commissionUsdCents, sellerNetUsdCents,
+    deliveryTime: offer.deliveryTime || "", status: "paid",
+    createdAt: offer.createdAt || payment.createdAt || paidAt, paidAt
+  };
+
+  // Idempotent wallet operations above prevent double credits on retries.
+  await firebasePut(env, "privateOrders/" + offerId, order);
+  await firebasePatch(env, "privateOffers/" + offerId, {
+    status: "paid", paymentReference: reference, paidAt, orderId: offerId
+  });
+  await firebasePatch(env, "privateOffersByBuyer/" + payment.buyerUid + "/" + offerId, {
+    status: "paid", paymentReference: reference, paidAt, orderId: offerId
+  });
+  await firebasePut(env, "platformEarnings/" + reference, {
+    reference, type: "private_offer", offerId, buyerUid: payment.buyerUid,
+    sellerUid: payment.sellerUid, currency: payment.currency,
+    grossCents: gross, commissionCents: commission, sellerNetCents: sellerNet,
+    grossUsdCents, commissionUsdCents, sellerNetUsdCents,
+    walletExchangeRate: paymentRate, createdAt: payment.createdAt || paidAt, creditedAt: paidAt
+  });
+  await firebasePatch(env, "payments/" + reference, {
+    status: "paid", paidAt, commissionCents: commission, sellerNetCents: sellerNet,
+    grossUsdCents, commissionUsdCents, sellerNetUsdCents,
+    walletExchangeRate: paymentRate, paystackTransactionId: verified.id || null
+  });
+  return Object.assign({}, payment, { status: "paid", paidAt, orderId: offerId,
+    commissionCents: commission, sellerNetCents: sellerNet, grossUsdCents,
+    commissionUsdCents, sellerNetUsdCents });
+}
+
 async function verifyAndCompletePayment(env, reference, user) {
   reference = cleanId(reference);
   if (!reference) throw new HttpError(400, "Invalid reference.");
   const payment = await firebaseGet(env, "payments/" + reference);
   if (!payment) throw new HttpError(404, "Payment not found.");
   if (user && payment.buyerUid !== user.uid) throw new HttpError(403, "This payment does not belong to you.");
+  if (payment.type === "private_offer") return await verifyAndCompletePrivateOfferPayment(env, reference, user);
   if (payment.status === "paid") return payment;
   const verified = await paystackRequest(env, "/transaction/verify/" + encodeURIComponent(reference), "GET");
   if (!verified || verified.status !== "success") throw new HttpError(402, "Payment has not been completed.");
@@ -633,106 +803,39 @@ async function handlePaystackWebhook(env, event) {
 
 // ------------------------- Cloudinary uploads -------------------------
 
-async function uploadFile(env, user, request) {
+async function uploadFile(env, user, body) {
   if (!env.CLOUDINARY_API_KEY || !env.CLOUDINARY_API_SECRET) {
     throw new HttpError(500, "Cloudinary secrets are not configured.");
   }
-
-  // Reject oversized requests before parsing multipart data. The file-size
-  // check below is authoritative; this check also limits multipart overhead.
-  const contentLength = Number(request.headers.get("Content-Length") || 0);
-  if (contentLength > CONFIG.MAX_UPLOAD_BODY_SIZE) {
-    throw new HttpError(413, "Upload request exceeds the configured maximum size.");
-  }
-
-  const contentType = String(request.headers.get("Content-Type") || "");
-  if (!/^multipart\/form-data\s*;/i.test(contentType)) {
-    throw new HttpError(415, "Upload must use multipart/form-data.");
-  }
-
-  let formData;
-  try {
-    formData = await request.formData();
-  } catch (_) {
-    throw new HttpError(400, "Invalid multipart upload request.");
-  }
-
-  // These names exactly match CloudinaryApi.uploadRaw():
-  // displayName (text), file (binary), plus productId for secure folder binding.
-  const productId = cleanId(formData.get("productId"));
-  const displayName = String(formData.get("displayName") || "file")
-    .replace(/[\r\n"]/g, "_")
-    .replace(/[\/\\]/g, "_")
-    .trim()
-    .slice(0, 180) || "file";
-  const uploaded = formData.get("file");
-
-  if (!productId) {
-    throw new HttpError(400, "Product ID is required for this upload.");
-  }
-  if (!(uploaded instanceof File)) {
-    throw new HttpError(400, "The multipart file field is missing or invalid.");
-  }
-  if (uploaded.size <= 0) {
-    throw new HttpError(400, "The selected file is empty.");
-  }
-
-  // A product does not exist yet during the normal seller publish flow.
-  // If the ID already exists, only its recorded owner may add files to it.
-  // For a not-yet-created product, the authenticated Firebase UID becomes
-  // the owner namespace; another seller cannot write into that namespace.
-  const existingProduct = await firebaseGet(env, "products/" + productId);
-  if (existingProduct && String(existingProduct.sellerUid || "") !== user.uid) {
-    throw new HttpError(403, "You do not own this product.");
-  }
-
-  const admin = String(user.email || "").toLowerCase() === CONFIG.ADMIN_EMAIL.toLowerCase();
-  if (!admin && uploaded.size > CONFIG.MAX_SELLER_FILE_SIZE) {
-    throw new HttpError(413, "Seller files are limited to 5 MB.");
-  }
-  if (uploaded.size > CONFIG.MAX_UPLOAD_BODY_SIZE) {
-    throw new HttpError(413, "File exceeds the configured maximum upload size.");
-  }
-
+  const productId = cleanId(body.productId);
+  const fileName = String(body.fileName || "file").slice(0, 180);
+  const dataUrl = String(body.dataUrl || "");
+  if (!productId || !dataUrl.startsWith("data:")) throw new HttpError(400, "Product ID and data URL are required.");
+  const product = await firebaseGet(env, "products/" + productId);
+  if (!product || product.sellerUid !== user.uid) throw new HttpError(403, "You do not own this product.");
+  const bytes = dataUrlToBytes(dataUrl);
+  const admin = user.email.toLowerCase() === CONFIG.ADMIN_EMAIL.toLowerCase();
+  if (!admin && bytes.byteLength > CONFIG.MAX_SELLER_FILE_SIZE) throw new HttpError(413, "Seller files are limited to 5 MB.");
   const timestamp = Math.floor(now() / 1000);
   const folder = CONFIG.CLOUDINARY_FOLDER + "/" + user.uid + "/" + productId;
   const params = "folder=" + folder + "&timestamp=" + timestamp + "&type=authenticated";
   const signature = await sha1Hex(params + env.CLOUDINARY_API_SECRET);
-
-  const cloudinaryForm = new FormData();
-  cloudinaryForm.append("file", uploaded, displayName);
-  cloudinaryForm.append("api_key", env.CLOUDINARY_API_KEY);
-  cloudinaryForm.append("timestamp", String(timestamp));
-  cloudinaryForm.append("folder", folder);
-  cloudinaryForm.append("type", "authenticated");
-  cloudinaryForm.append("signature", signature);
-
-  const cloudinaryResponse = await fetch(
-    "https://api.cloudinary.com/v1_1/" + CONFIG.CLOUDINARY_CLOUD + "/raw/upload",
-    { method: "POST", body: cloudinaryForm }
-  );
-  const result = await cloudinaryResponse.json().catch(() => ({}));
-
-  if (!cloudinaryResponse.ok || !result.public_id || !result.asset_id) {
-    throw new HttpError(502, "Cloudinary upload failed.", {
-      message: result.error && result.error.message
-        ? result.error.message
-        : "Cloudinary did not return the expected raw-file metadata."
-    });
-  }
-
-  // Do not expose a public delivery URL. Downloads remain signed and gated
-  // by the existing authenticated product-download endpoint.
+  const form = new FormData();
+  form.append("file", new Blob([bytes]), fileName);
+  form.append("api_key", env.CLOUDINARY_API_KEY);
+  form.append("timestamp", String(timestamp));
+  form.append("folder", folder);
+  form.append("type", "authenticated");
+  form.append("signature", signature);
+  const res = await fetch("https://api.cloudinary.com/v1_1/" + CONFIG.CLOUDINARY_CLOUD + "/raw/upload", { method: "POST", body: form });
+  const result = await res.json().catch(() => ({}));
+  if (!res.ok || !result.public_id) throw new HttpError(502, "Cloudinary upload failed.", { message: result.error && result.error.message });
   return {
-    assetId: String(result.asset_id),
-    publicId: String(result.public_id),
-    resourceType: String(result.resource_type || "raw"),
-    deliveryType: "authenticated",
-    ownerUid: user.uid,
-    format: String(result.format || ""),
-    bytes: Number(result.bytes || uploaded.size),
-    version: Number(result.version || 0),
-    fileName: displayName,
+    publicId: result.public_id,
+    resourceType: result.resource_type,
+    format: result.format,
+    bytes: result.bytes,
+    fileName,
     secure: true,
     uploadedAt: now()
   };
