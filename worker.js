@@ -122,8 +122,8 @@ export default {
       }
 
       if (method === "POST" && path === "/api/files/upload") {
-        const body = await readBody(request, CONFIG.MAX_UPLOAD_BODY_SIZE);
-        return response(await uploadFile(env, user, body), 200, cors);
+        const file = await uploadFile(env, user, request);
+        return response({ success: true, file: file }, 200, cors);
       }
 
       if (method === "GET" && path === "/api/seller/orders") {
@@ -633,39 +633,106 @@ async function handlePaystackWebhook(env, event) {
 
 // ------------------------- Cloudinary uploads -------------------------
 
-async function uploadFile(env, user, body) {
+async function uploadFile(env, user, request) {
   if (!env.CLOUDINARY_API_KEY || !env.CLOUDINARY_API_SECRET) {
     throw new HttpError(500, "Cloudinary secrets are not configured.");
   }
-  const productId = cleanId(body.productId);
-  const fileName = String(body.fileName || "file").slice(0, 180);
-  const dataUrl = String(body.dataUrl || "");
-  if (!productId || !dataUrl.startsWith("data:")) throw new HttpError(400, "Product ID and data URL are required.");
-  const product = await firebaseGet(env, "products/" + productId);
-  if (!product || product.sellerUid !== user.uid) throw new HttpError(403, "You do not own this product.");
-  const bytes = dataUrlToBytes(dataUrl);
-  const admin = user.email.toLowerCase() === CONFIG.ADMIN_EMAIL.toLowerCase();
-  if (!admin && bytes.byteLength > CONFIG.MAX_SELLER_FILE_SIZE) throw new HttpError(413, "Seller files are limited to 5 MB.");
+
+  // Reject oversized requests before parsing multipart data. The file-size
+  // check below is authoritative; this check also limits multipart overhead.
+  const contentLength = Number(request.headers.get("Content-Length") || 0);
+  if (contentLength > CONFIG.MAX_UPLOAD_BODY_SIZE) {
+    throw new HttpError(413, "Upload request exceeds the configured maximum size.");
+  }
+
+  const contentType = String(request.headers.get("Content-Type") || "");
+  if (!/^multipart\/form-data\s*;/i.test(contentType)) {
+    throw new HttpError(415, "Upload must use multipart/form-data.");
+  }
+
+  let formData;
+  try {
+    formData = await request.formData();
+  } catch (_) {
+    throw new HttpError(400, "Invalid multipart upload request.");
+  }
+
+  // These names exactly match CloudinaryApi.uploadRaw():
+  // displayName (text), file (binary), plus productId for secure folder binding.
+  const productId = cleanId(formData.get("productId"));
+  const displayName = String(formData.get("displayName") || "file")
+    .replace(/[\r\n"]/g, "_")
+    .replace(/[\/\\]/g, "_")
+    .trim()
+    .slice(0, 180) || "file";
+  const uploaded = formData.get("file");
+
+  if (!productId) {
+    throw new HttpError(400, "Product ID is required for this upload.");
+  }
+  if (!(uploaded instanceof File)) {
+    throw new HttpError(400, "The multipart file field is missing or invalid.");
+  }
+  if (uploaded.size <= 0) {
+    throw new HttpError(400, "The selected file is empty.");
+  }
+
+  // A product does not exist yet during the normal seller publish flow.
+  // If the ID already exists, only its recorded owner may add files to it.
+  // For a not-yet-created product, the authenticated Firebase UID becomes
+  // the owner namespace; another seller cannot write into that namespace.
+  const existingProduct = await firebaseGet(env, "products/" + productId);
+  if (existingProduct && String(existingProduct.sellerUid || "") !== user.uid) {
+    throw new HttpError(403, "You do not own this product.");
+  }
+
+  const admin = String(user.email || "").toLowerCase() === CONFIG.ADMIN_EMAIL.toLowerCase();
+  if (!admin && uploaded.size > CONFIG.MAX_SELLER_FILE_SIZE) {
+    throw new HttpError(413, "Seller files are limited to 5 MB.");
+  }
+  if (uploaded.size > CONFIG.MAX_UPLOAD_BODY_SIZE) {
+    throw new HttpError(413, "File exceeds the configured maximum upload size.");
+  }
+
   const timestamp = Math.floor(now() / 1000);
   const folder = CONFIG.CLOUDINARY_FOLDER + "/" + user.uid + "/" + productId;
   const params = "folder=" + folder + "&timestamp=" + timestamp + "&type=authenticated";
   const signature = await sha1Hex(params + env.CLOUDINARY_API_SECRET);
-  const form = new FormData();
-  form.append("file", new Blob([bytes]), fileName);
-  form.append("api_key", env.CLOUDINARY_API_KEY);
-  form.append("timestamp", String(timestamp));
-  form.append("folder", folder);
-  form.append("type", "authenticated");
-  form.append("signature", signature);
-  const res = await fetch("https://api.cloudinary.com/v1_1/" + CONFIG.CLOUDINARY_CLOUD + "/raw/upload", { method: "POST", body: form });
-  const result = await res.json().catch(() => ({}));
-  if (!res.ok || !result.public_id) throw new HttpError(502, "Cloudinary upload failed.", { message: result.error && result.error.message });
+
+  const cloudinaryForm = new FormData();
+  cloudinaryForm.append("file", uploaded, displayName);
+  cloudinaryForm.append("api_key", env.CLOUDINARY_API_KEY);
+  cloudinaryForm.append("timestamp", String(timestamp));
+  cloudinaryForm.append("folder", folder);
+  cloudinaryForm.append("type", "authenticated");
+  cloudinaryForm.append("signature", signature);
+
+  const cloudinaryResponse = await fetch(
+    "https://api.cloudinary.com/v1_1/" + CONFIG.CLOUDINARY_CLOUD + "/raw/upload",
+    { method: "POST", body: cloudinaryForm }
+  );
+  const result = await cloudinaryResponse.json().catch(() => ({}));
+
+  if (!cloudinaryResponse.ok || !result.public_id || !result.asset_id) {
+    throw new HttpError(502, "Cloudinary upload failed.", {
+      message: result.error && result.error.message
+        ? result.error.message
+        : "Cloudinary did not return the expected raw-file metadata."
+    });
+  }
+
+  // Do not expose a public delivery URL. Downloads remain signed and gated
+  // by the existing authenticated product-download endpoint.
   return {
-    publicId: result.public_id,
-    resourceType: result.resource_type,
-    format: result.format,
-    bytes: result.bytes,
-    fileName,
+    assetId: String(result.asset_id),
+    publicId: String(result.public_id),
+    resourceType: String(result.resource_type || "raw"),
+    deliveryType: "authenticated",
+    ownerUid: user.uid,
+    format: String(result.format || ""),
+    bytes: Number(result.bytes || uploaded.size),
+    version: Number(result.version || 0),
+    fileName: displayName,
     secure: true,
     uploadedAt: now()
   };
