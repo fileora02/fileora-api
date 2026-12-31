@@ -140,7 +140,7 @@ export default {
       }
 
       if (method === "POST" && path === "/api/files/upload") {
-        const body = await readBody(request, CONFIG.MAX_UPLOAD_BODY_SIZE);
+        const body = await readUploadBody(request, CONFIG.MAX_UPLOAD_BODY_SIZE);
         return response(await uploadFile(env, user, body), 200, cors);
       }
 
@@ -287,10 +287,30 @@ function response(data, status, cors) {
 }
 
 function validateEnvironment(env) {
-  const required = ["FIREBASE_SERVICE_ACCOUNT", "FIREBASE_DATABASE_URL", "FIREBASE_WEB_API_KEY", "PAYSTACK_SECRET_KEY"];
-  for (const key of required) {
-    if (!env[key]) throw new HttpError(500, "Worker configuration missing: " + key);
+  const required = ["FIREBASE_SERVICE_ACCOUNT", "FIREBASE_DATABASE_URL", "FIREBASE_WEB_API_KEY"];
+  for (const key of required) if (!env[key]) throw new HttpError(500, "Worker configuration missing: " + key);
+}
+function requirePaystack(env) {
+  if (!env.PAYSTACK_SECRET_KEY) throw new HttpError(500, "Worker configuration missing: PAYSTACK_SECRET_KEY");
+}
+async function readUploadBody(request, maxSize) {
+  const limit = Number(maxSize) > 0 ? Number(maxSize) : CONFIG.MAX_UPLOAD_BODY_SIZE;
+  const type = String(request.headers.get("Content-Type") || "").toLowerCase();
+  if (type.indexOf("multipart/form-data") >= 0) {
+    let form;
+    try { form = await request.formData(); } catch (_) { throw new HttpError(400, "Invalid multipart upload body."); }
+    const file = form.get("file") || form.get("upload") || form.get("data");
+    if (!file || typeof file.arrayBuffer !== "function") throw new HttpError(400, "Upload file is missing.");
+    if (file.size > limit) throw new HttpError(413, "Upload request is too large.");
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    let binary = "";
+    for (let i = 0; i < bytes.length; i += 32768) binary += String.fromCharCode.apply(null, bytes.subarray(i, Math.min(i + 32768, bytes.length)));
+    return { productId: String(form.get("productId") || form.get("requestId") || ""), fileName: String(form.get("fileName") || file.name || "file"), dataUrl: "data:" + (file.type || "application/octet-stream") + ";base64," + btoa(binary) };
   }
+  const raw = await request.text();
+  if (raw.length > limit * 1.5) throw new HttpError(413, "Upload request is too large.");
+  try { const body = raw ? JSON.parse(raw) : {}; if (!body.productId && body.requestId) body.productId = body.requestId; return body; }
+  catch (_) { throw new HttpError(400, "Invalid upload body. Send JSON with dataUrl or multipart/form-data with a file."); }
 }
 
 async function readBody(request, maxSize) {
@@ -514,6 +534,7 @@ async function getUsdKesRate() {
 }
 
 async function paystackRequest(env, endpoint, method, body) {
+  requirePaystack(env);
   const res = await fetch("https://api.paystack.co" + endpoint, {
     method: method || "GET",
     headers: {
@@ -544,7 +565,16 @@ async function initializePayment(env, user, body) {
   const sellerUid = cleanId(product.sellerUid);
   if (!sellerUid || sellerUid === user.uid) throw new HttpError(400, "You cannot purchase your own product.");
   const currency = currencyCode(body.currency || "USD");
-  const mode = String(body.paymentMode || "card");
+  const mode = String(body.paymentMode || "card").trim().toLowerCase();
+  if (mode !== "card" && mode !== "paystack_methods" && mode !== "mpesa_direct") {
+    throw new HttpError(400, "Unsupported payment method.");
+  }
+  if (mode === "paystack_methods" && currency !== "KES") {
+    throw new HttpError(400, "Paystack M-PESA methods require KES.");
+  }
+  if (mode === "mpesa_direct") {
+    throw new HttpError(400, "Use the M-PESA phone prompt option for direct STK Push, or choose M-PESA & Other Methods for hosted Paystack checkout.");
+  }
   const amount = Number(product.price || product.priceAmount || 0);
   if (!Number.isFinite(amount) || amount < 0) throw new HttpError(400, "Product price is invalid.");
   if (amount === 0) throw new HttpError(400, "This product is free; use the free download endpoint.");
@@ -572,6 +602,10 @@ async function initializePayment(env, user, body) {
     amount: amountCents,
     currency,
     reference,
+    // Force Paystack's hosted checkout to show the selected payment channel.
+    // KES + paystack_methods opens the HTTPS mobile-money/M-PESA checkout,
+    // rather than falling back to the default card-first checkout.
+    channels: mode === "paystack_methods" ? ["mobile_money"] : ["card"],
     callback_url: CONFIG.PAYSTACK_CALLBACK,
     metadata: { productId, buyerUid: user.uid, sellerUid, app: CONFIG.APP_NAME, paymentMode: mode }
   });
@@ -804,24 +838,34 @@ async function handlePaystackWebhook(env, event) {
 // ------------------------- Cloudinary uploads -------------------------
 
 async function uploadFile(env, user, body) {
-  if (!env.CLOUDINARY_API_KEY || !env.CLOUDINARY_API_SECRET) {
-    throw new HttpError(500, "Cloudinary secrets are not configured.");
-  }
-  const productId = cleanId(body.productId);
-  const fileName = String(body.fileName || "file").slice(0, 180);
+  if (!env.CLOUDINARY_API_KEY || !env.CLOUDINARY_API_SECRET) throw new HttpError(500, "Cloudinary secrets are not configured.");
+  const productId = cleanId(body.productId || body.requestId);
+  const fileName = String(body.fileName || "file").replace(/[\\r\\n]/g, "_").slice(0, 180);
   const dataUrl = String(body.dataUrl || "");
-  if (!productId || !dataUrl.startsWith("data:")) throw new HttpError(400, "Product ID and data URL are required.");
+  if (!productId || !dataUrl.startsWith("data:")) throw new HttpError(400, "Product/request ID and file data are required.");
   const product = await firebaseGet(env, "products/" + productId);
-  if (!product || product.sellerUid !== user.uid) throw new HttpError(403, "You do not own this product.");
+  if (product) {
+    if (String(product.sellerUid || product.sellerId || "") !== user.uid) {
+      throw new HttpError(403, "You do not own this product.");
+    }
+  } else {
+    // Private-offer attachments are uploaded against a seller-owned request.
+    // New marketplace products are uploaded before their product record is
+    // published, so an authenticated seller may also upload to a new ID.
+    const orderRequest = await firebaseGet(env, "customOrderRequests/" + user.uid + "/" + productId);
+    if (orderRequest && String(orderRequest.sellerUid || user.uid) !== user.uid) {
+      throw new HttpError(403, "You do not own this order request.");
+    }
+  }
   const bytes = dataUrlToBytes(dataUrl);
-  const admin = user.email.toLowerCase() === CONFIG.ADMIN_EMAIL.toLowerCase();
+  const admin = String(user.email || "").toLowerCase() === CONFIG.ADMIN_EMAIL.toLowerCase();
   if (!admin && bytes.byteLength > CONFIG.MAX_SELLER_FILE_SIZE) throw new HttpError(413, "Seller files are limited to 5 MB.");
   const timestamp = Math.floor(now() / 1000);
   const folder = CONFIG.CLOUDINARY_FOLDER + "/" + user.uid + "/" + productId;
   const params = "folder=" + folder + "&timestamp=" + timestamp + "&type=authenticated";
   const signature = await sha1Hex(params + env.CLOUDINARY_API_SECRET);
   const form = new FormData();
-  form.append("file", new Blob([bytes]), fileName);
+  form.append("file", new Blob([bytes], { type: "application/octet-stream" }), fileName);
   form.append("api_key", env.CLOUDINARY_API_KEY);
   form.append("timestamp", String(timestamp));
   form.append("folder", folder);
@@ -829,15 +873,12 @@ async function uploadFile(env, user, body) {
   form.append("signature", signature);
   const res = await fetch("https://api.cloudinary.com/v1_1/" + CONFIG.CLOUDINARY_CLOUD + "/raw/upload", { method: "POST", body: form });
   const result = await res.json().catch(() => ({}));
-  if (!res.ok || !result.public_id) throw new HttpError(502, "Cloudinary upload failed.", { message: result.error && result.error.message });
+  if (!res.ok || !result.public_id || !result.asset_id) throw new HttpError(502, "Cloudinary upload failed.", { status: res.status, message: result.error && result.error.message ? result.error.message : "Cloudinary did not return an asset ID." });
   return {
-    publicId: result.public_id,
-    resourceType: result.resource_type,
-    format: result.format,
-    bytes: result.bytes,
-    fileName,
-    secure: true,
-    uploadedAt: now()
+    assetId: result.asset_id, publicId: result.public_id,
+    resourceType: result.resource_type || "raw", deliveryType: result.type || "authenticated",
+    ownerUid: user.uid, format: result.format || "", bytes: Number(result.bytes || bytes.byteLength),
+    fileName, version: Number(result.version || 0), secure: true, uploadedAt: now()
   };
 }
 
@@ -850,7 +891,7 @@ async function downloadProductFile(request, env, user, productId, fileIndex, cor
   if (fileIndex >= files.length) throw new HttpError(404, "File not found.");
   const file = files[fileIndex];
   const isFree = Number(product.price || 0) <= 0;
-  const paidPurchase = await firebaseGet(env, "purchases/" + user.uid + "/" + productId);
+  const paidPurchase = isFree ? null : await firebaseGet(env, "purchases/" + user.uid + "/" + productId);
   if (!isFree && (!paidPurchase || paidPurchase.status !== "paid")) {
     throw new HttpError(403, "Purchase required before downloading this product.");
   }
@@ -858,7 +899,7 @@ async function downloadProductFile(request, env, user, productId, fileIndex, cor
   if (!publicId || !publicId.startsWith(CONFIG.CLOUDINARY_FOLDER + "/" + product.sellerUid + "/" + productId + "/")) {
     throw new HttpError(400, "Product file reference is invalid.");
   }
-  const downloadUrl = await cloudinarySignedDownload(env, publicId, file.format || "");
+  const downloadUrl = await cloudinarySignedDownload(env, file.assetId || file.asset_id || "", publicId, file.fileName || file.name || "download");
   const downloadId = randomId(20);
   const recordPath = "downloads/" + user.uid + "/" + productId + "/files/" + fileIndex;
   await firebasePut(env, recordPath, {
@@ -867,8 +908,12 @@ async function downloadProductFile(request, env, user, productId, fileIndex, cor
   });
   const upstream = await fetch(downloadUrl);
   if (!upstream.ok || !upstream.body) {
-    await firebasePatch(env, recordPath, { status: "failed", failedAt: now() });
-    throw new HttpError(502, "File provider could not deliver the download.");
+    const providerText = await upstream.text().catch(() => "");
+    try { await firebasePatch(env, recordPath, { status: "failed", failedAt: now(), providerStatus: upstream.status }); } catch (_) {}
+    throw new HttpError(502, "Cloudinary download failed.", {
+      providerStatus: upstream.status,
+      providerMessage: String(providerText || upstream.statusText || "No response body").slice(0, 500)
+    });
   }
   const reader = upstream.body.getReader();
   const stream = new ReadableStream({
@@ -876,8 +921,12 @@ async function downloadProductFile(request, env, user, productId, fileIndex, cor
       try {
         const part = await reader.read();
         if (part.done) {
+          const completedAt = now();
+          for (let attempt = 0; attempt < 3; attempt++) {
+            try { await firebasePatch(env, recordPath, { status: "completed", completedAt }); break; }
+            catch (writeError) { if (attempt === 2) console.error("Download completion record failed:", writeError); }
+          }
           controller.close();
-          await firebasePatch(env, recordPath, { status: "completed", completedAt: now() });
         } else controller.enqueue(part.value);
       } catch (e) {
         controller.error(e);
@@ -897,15 +946,21 @@ async function downloadProductFile(request, env, user, productId, fileIndex, cor
   return new Response(stream, { status: 200, headers });
 }
 
-async function cloudinarySignedDownload(env, publicId, format) {
+async function cloudinarySignedDownload(env, assetId, publicId, fileName) {
+  if (!env.CLOUDINARY_API_KEY || !env.CLOUDINARY_API_SECRET) throw new HttpError(500, "Cloudinary secrets are not configured.");
+  if (!assetId) throw new HttpError(400, "The uploaded file is missing its Cloudinary asset ID.");
   const timestamp = Math.floor(now() / 1000);
-  const signature = await sha1Hex("public_id=" + publicId + "&timestamp=" + timestamp + env.CLOUDINARY_API_SECRET);
-  const encodedId = publicId.split("/").map(encodeURIComponent).join("/");
-  const suffix = format ? "." + encodeURIComponent(format) : "";
-  return "https://api.cloudinary.com/v1_1/" + CONFIG.CLOUDINARY_CLOUD +
-    "/raw/download?public_id=" + encodedId + suffix +
-    "&timestamp=" + timestamp + "&api_key=" + encodeURIComponent(env.CLOUDINARY_API_KEY) +
-    "&signature=" + signature;
+  const expiresAt = timestamp + CONFIG.DOWNLOAD_LINK_SECONDS;
+  const safeName = String(fileName || "download").replace(/[\\r\\n"]/g, "_").slice(0, 180);
+  const params = "asset_id=" + assetId + "&attachment=true&expires_at=" + expiresAt +
+    "&target_filename=" + safeName + "&timestamp=" + timestamp;
+  const signature = await sha1Hex(params + env.CLOUDINARY_API_SECRET);
+  const query = new URLSearchParams({
+    asset_id: assetId, attachment: "true", target_filename: safeName,
+    expires_at: String(expiresAt), timestamp: String(timestamp),
+    api_key: env.CLOUDINARY_API_KEY, signature
+  });
+  return "https://api.cloudinary.com/v1_1/" + CONFIG.CLOUDINARY_CLOUD + "/asset/download?" + query.toString();
 }
 
 async function getReviews(env, user, productId) {
