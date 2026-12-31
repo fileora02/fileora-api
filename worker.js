@@ -140,9 +140,8 @@ export default {
       }
 
       if (method === "POST" && path === "/api/files/upload") {
-        const body = await readUploadBody(request, CONFIG.MAX_UPLOAD_BODY_SIZE);
-        const uploaded = await uploadFile(env, user, body);
-        return response({ success: true, file: uploaded }, 200, cors);
+        const body = await readBody(request, CONFIG.MAX_UPLOAD_BODY_SIZE);
+        return response(await uploadFile(env, user, body), 200, cors);
       }
 
       if (method === "GET" && path === "/api/seller/orders") {
@@ -300,36 +299,6 @@ async function readBody(request, maxSize) {
   if (textBody.length > limit) throw new HttpError(413, "Request body is too large.");
   try { return textBody ? JSON.parse(textBody) : {}; }
   catch (_) { throw new HttpError(400, "Invalid JSON request body."); }
-}
-
-
-// Parse the Android CloudinaryApi multipart upload. Do not call request.text()
-// for binary uploads: it corrupts file bytes and rejects valid multipart data.
-async function readUploadBody(request, maxSize) {
-  const contentType = String(request.headers.get("Content-Type") || "").toLowerCase();
-  const limit = Number(maxSize) > 0 ? Number(maxSize) : CONFIG.MAX_BODY_SIZE;
-  const declaredLength = Number(request.headers.get("Content-Length") || 0);
-  if (declaredLength > limit) throw new HttpError(413, "Request body is too large.");
-
-  if (contentType.indexOf("multipart/form-data") !== 0) {
-    return await readBody(request, limit);
-  }
-
-  let form;
-  try { form = await request.formData(); }
-  catch (_) { throw new HttpError(400, "Invalid multipart upload."); }
-
-  const uploaded = form.get("file");
-  if (!uploaded || typeof uploaded.arrayBuffer !== "function") {
-    throw new HttpError(400, "Upload file is missing.");
-  }
-  if (uploaded.size > limit) throw new HttpError(413, "Request body is too large.");
-  const bytes = new Uint8Array(await uploaded.arrayBuffer());
-  return {
-    productId: String(form.get("productId") || form.get("requestId") || ""),
-    fileName: String(form.get("displayName") || form.get("fileName") || uploaded.name || "file").slice(0, 180),
-    fileBytes: bytes
-  };
 }
 
 function cleanId(value) {
@@ -634,13 +603,34 @@ async function initializePrivateOfferPayment(env, user, body) {
   }
   if (status !== "pending_payment") throw new HttpError(409, "This private offer is not available for payment.");
 
-  const currency = currencyCode(offer.currency || "USD");
-  const amount = Number(offer.amount);
-  if (!Number.isFinite(amount) || amount <= 0 || amount > 100000000) {
+  // Honour the currency explicitly selected in CheckoutActivity. The saved
+  // offer currency is only the fallback when no valid selection was supplied.
+  const savedCurrency = currencyCode(offer.currency || "USD");
+  const requestedCurrency = String(body.currency || "").trim().toUpperCase();
+  const currency = requestedCurrency === "KES" || requestedCurrency === "USD"
+    ? requestedCurrency : savedCurrency;
+
+  const savedAmount = Number(offer.amount);
+  if (!Number.isFinite(savedAmount) || savedAmount <= 0 || savedAmount > 100000000) {
     throw new HttpError(400, "The saved private-offer amount is invalid.");
   }
-  const amountCents = Math.round(amount * 100);
-  if (!Number.isSafeInteger(amountCents) || amountCents <= 0) throw new HttpError(400, "Invalid private-offer amount.");
+
+  // Convert only when the buyer selects a currency different from the one
+  // used when the offer was created. Keep the exchange rate on the payment
+  // record so settlement and verification use the same rate.
+  const exchangeRate = (savedCurrency === "KES" || currency === "KES")
+    ? await getUsdKesRate() : 1;
+  let selectedAmount = savedAmount;
+  if (savedCurrency === "USD" && currency === "KES") {
+    selectedAmount = savedAmount * exchangeRate;
+  } else if (savedCurrency === "KES" && currency === "USD") {
+    selectedAmount = savedAmount / exchangeRate;
+  }
+
+  const amountCents = Math.round(selectedAmount * 100);
+  if (!Number.isSafeInteger(amountCents) || amountCents <= 0) {
+    throw new HttpError(400, "Invalid private-offer amount.");
+  }
 
   const reference = "FILEORA_PO_" + user.uid.slice(0, 8) + "_" + now() + "_" + randomId(8);
   const payment = {
@@ -648,38 +638,50 @@ async function initializePrivateOfferPayment(env, user, body) {
     buyerUid: user.uid, buyerEmail: user.email, sellerUid,
     offerTitle: String(offer.title || "Private order").slice(0, 180),
     currency, amountCents, amount: amountCents / 100,
-    exchangeRate: currency === "KES" ? await getUsdKesRate() : 1,
+    exchangeRate: currency === "KES" ? exchangeRate : (savedCurrency === "KES" ? exchangeRate : 1),
+    originalCurrency: savedCurrency,
+    originalAmount: savedAmount,
     commissionPercent: CONFIG.COMMISSION_PERCENT,
     sellerPercent: CONFIG.SELLER_PERCENT,
     status: "pending", createdAt: now()
   };
   await firebasePut(env, "payments/" + reference, payment);
 
-  if (currency === "USD") {
-    const init = await paystackRequest(env, "/transaction/initialize", "POST", {
-      email: user.email, amount: amountCents, currency: "USD", reference,
-      callback_url: CONFIG.PAYSTACK_CALLBACK,
-      metadata: { app: CONFIG.APP_NAME, type: "private_offer", offerId, buyerUid: user.uid, sellerUid }
-    });
-    if (!init.authorization_url) throw new HttpError(502, "Paystack did not return a checkout URL.");
-    await firebasePatch(env, "payments/" + reference, {
-      authorizationUrl: init.authorization_url, accessCode: init.access_code || null, paystackId: init.id || null
-    });
-    return { success: true, reference, offerId, authorizationUrl: init.authorization_url, accessCode: init.access_code || "", amount: amountCents / 100, currency };
-  }
-
-  const phone = normalizePrivateOfferPhone(body.phone);
-  const charge = await paystackRequest(env, "/charge", "POST", {
-    email: user.email, amount: amountCents, currency: "KES", reference,
-    mobile_money: { phone, provider: "mpesa" },
-    metadata: { app: CONFIG.APP_NAME, type: "private_offer", offerId, buyerUid: user.uid, sellerUid }
+  // Both options use Paystack's hosted checkout. KES is restricted to the
+  // mobile-money channel so the buyer can choose M-PESA there; USD uses card.
+  const channels = currency === "KES" ? ["mobile_money"] : ["card"];
+  const init = await paystackRequest(env, "/transaction/initialize", "POST", {
+    email: user.email,
+    amount: amountCents,
+    currency,
+    reference,
+    callback_url: CONFIG.PAYSTACK_CALLBACK,
+    channels,
+    metadata: {
+      app: CONFIG.APP_NAME,
+      type: "private_offer",
+      offerId,
+      buyerUid: user.uid,
+      sellerUid,
+      selectedCurrency: currency
+    }
   });
+  if (!init.authorization_url) throw new HttpError(502, "Paystack did not return a checkout URL.");
   await firebasePatch(env, "payments/" + reference, {
-    chargeStatus: charge.status || "", displayText: charge.display_text || "Check your phone and complete the M-PESA prompt."
+    authorizationUrl: init.authorization_url,
+    accessCode: init.access_code || null,
+    paystackId: init.id || null
   });
-  return { success: true, reference, offerId, currency, amount: amountCents / 100,
-    paymentType: "mpesa_stk", chargeStatus: charge.status || "",
-    displayText: charge.display_text || "Check your phone and complete the M-PESA prompt." };
+  return {
+    success: true,
+    reference,
+    offerId,
+    authorizationUrl: init.authorization_url,
+    accessCode: init.access_code || "",
+    amount: amountCents / 100,
+    currency,
+    paymentType: currency === "KES" ? "mobile_money" : "card"
+  };
 }
 
 function normalizePrivateOfferPhone(value) {
@@ -838,34 +840,15 @@ async function uploadFile(env, user, body) {
   if (!env.CLOUDINARY_API_KEY || !env.CLOUDINARY_API_SECRET) {
     throw new HttpError(500, "Cloudinary secrets are not configured.");
   }
-  const productId = cleanId(body.productId || body.requestId);
-  const fileName = String(body.fileName || body.displayName || "file").slice(0, 180);
-  if (!productId) throw new HttpError(400, "Product ID is required.");
-
-  // A marketplace file is uploaded before SellFragment publishes the product.
-  // If a product already exists, enforce its seller ownership. If it does not
-  // exist yet, the authenticated seller gets a private user-scoped upload path.
+  const productId = cleanId(body.productId);
+  const fileName = String(body.fileName || "file").slice(0, 180);
+  const dataUrl = String(body.dataUrl || "");
+  if (!productId || !dataUrl.startsWith("data:")) throw new HttpError(400, "Product ID and data URL are required.");
   const product = await firebaseGet(env, "products/" + productId);
-  if (product && String(product.sellerUid || product.sellerId || "") !== user.uid) {
-    throw new HttpError(403, "You do not own this product.");
-  }
-
-  let bytes;
-  if (body.fileBytes instanceof Uint8Array) {
-    bytes = body.fileBytes;
-  } else if (body.fileBytes instanceof ArrayBuffer) {
-    bytes = new Uint8Array(body.fileBytes);
-  } else {
-    const dataUrl = String(body.dataUrl || "");
-    if (!dataUrl.startsWith("data:")) throw new HttpError(400, "Upload file data is required.");
-    bytes = dataUrlToBytes(dataUrl);
-  }
-  if (!bytes || !bytes.byteLength) throw new HttpError(400, "The selected file is empty.");
-
-  const admin = String(user.email || "").toLowerCase() === CONFIG.ADMIN_EMAIL.toLowerCase();
-  if (!admin && bytes.byteLength > CONFIG.MAX_SELLER_FILE_SIZE) {
-    throw new HttpError(413, "Seller files are limited to 5 MB.");
-  }
+  if (!product || product.sellerUid !== user.uid) throw new HttpError(403, "You do not own this product.");
+  const bytes = dataUrlToBytes(dataUrl);
+  const admin = user.email.toLowerCase() === CONFIG.ADMIN_EMAIL.toLowerCase();
+  if (!admin && bytes.byteLength > CONFIG.MAX_SELLER_FILE_SIZE) throw new HttpError(413, "Seller files are limited to 5 MB.");
   const timestamp = Math.floor(now() / 1000);
   const folder = CONFIG.CLOUDINARY_FOLDER + "/" + user.uid + "/" + productId;
   const params = "folder=" + folder + "&timestamp=" + timestamp + "&type=authenticated";
@@ -879,21 +862,14 @@ async function uploadFile(env, user, body) {
   form.append("signature", signature);
   const res = await fetch("https://api.cloudinary.com/v1_1/" + CONFIG.CLOUDINARY_CLOUD + "/raw/upload", { method: "POST", body: form });
   const result = await res.json().catch(() => ({}));
-  if (!res.ok || !result.public_id) {
-    throw new HttpError(502, "Cloudinary upload failed.", { message: result.error && result.error.message });
-  }
+  if (!res.ok || !result.public_id) throw new HttpError(502, "Cloudinary upload failed.", { message: result.error && result.error.message });
   return {
-    success: true,
-    assetId: result.asset_id || result.public_id,
     publicId: result.public_id,
-    resourceType: result.resource_type || "raw",
-    format: result.format || "",
-    bytes: result.bytes || bytes.byteLength,
+    resourceType: result.resource_type,
+    format: result.format,
+    bytes: result.bytes,
     fileName,
     secure: true,
-    deliveryType: "authenticated",
-    ownerUid: user.uid,
-    version: result.version || 0,
     uploadedAt: now()
   };
 }
