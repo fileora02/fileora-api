@@ -200,6 +200,17 @@ export default {
         return response(await submitReview(env, user, body), 200, cors);
       }
 
+      if (path === "/api/reviews" && method === "PUT") {
+        const body = await readBody(request);
+        return response(await editReview(env, user, body), 200, cors);
+      }
+
+      if (path === "/api/reviews" && method === "DELETE") {
+        const productId = cleanId(url.searchParams.get("productId"));
+        if (!productId) throw new HttpError(400, "Product ID is required.");
+        return response(await deleteReview(env, user, productId), 200, cors);
+      }
+
       if (path === "/api/admin/withdrawals" && method === "GET") {
         await requireAdmin(user);
         return response(await listAdminWithdrawals(env), 200, cors);
@@ -1034,11 +1045,9 @@ async function downloadProductFile(request, env, user, productId, fileIndex, cor
   const fileName = String(file.fileName || file.name || "download")
     .replace(/[\r\n"]/g, "_")
     .slice(0, 180);
-  const downloadUrl = await cloudinarySignedDownload(env, assetId, publicId, fileName);
-
   const downloadId = randomId(20);
   const recordPath = "downloads/" + user.uid + "/" + productId + "/files/" + fileIndex;
-  await firebasePut(env, recordPath, {
+  const startRecord = {
     buyerUid: user.uid,
     productId,
     fileIndex,
@@ -1046,21 +1055,50 @@ async function downloadProductFile(request, env, user, productId, fileIndex, cor
     downloadId,
     startedAt: now(),
     paymentReference: paidPurchase && paidPurchase.paymentReference || "free"
-  });
+  };
 
-  const upstream = await fetch(downloadUrl);
+  // Download delivery must not depend on a non-essential analytics/status write.
+  // A temporary Firebase write outage should not prevent a valid buyer receiving the file.
+  try {
+    await firebasePut(env, recordPath, startRecord);
+  } catch (recordError) {
+    console.error("Could not write download-start record:", recordError);
+  }
+
+  let upstreamResult;
+  try {
+    upstreamResult = await fetchCloudinaryDownloadWithRetry(
+      env, assetId, publicId, fileName
+    );
+  } catch (downloadError) {
+    try {
+      await firebasePatch(env, recordPath, {
+        status: "failed",
+        failedAt: now(),
+        failureMessage: String(downloadError && downloadError.message || "Cloudinary request failed").slice(0, 500)
+      });
+    } catch (recordError) {
+      console.error("Could not write download-failed record:", recordError);
+    }
+    throw downloadError;
+  }
+  const upstream = upstreamResult.response;
   if (!upstream.ok || !upstream.body) {
     const providerText = await upstream.text().catch(() => "");
     try {
       await firebasePatch(env, recordPath, {
         status: "failed",
         failedAt: now(),
-        providerStatus: upstream.status
+        providerStatus: upstream.status,
+        attempts: upstreamResult.attempts
       });
-    } catch (_) {}
-    throw new HttpError(502, "Cloudinary download failed.", {
+    } catch (recordError) {
+      console.error("Could not write download-failed record:", recordError);
+    }
+    throw new HttpError(502, "Cloudinary download failed after " + upstreamResult.attempts + " attempt(s).", {
       providerStatus: upstream.status,
-      providerMessage: String(providerText || upstream.statusText || "No response body").slice(0, 500)
+      providerMessage: String(providerText || upstream.statusText || "No response body").slice(0, 500),
+      attempts: upstreamResult.attempts
     });
   }
 
@@ -1075,7 +1113,8 @@ async function downloadProductFile(request, env, user, productId, fileIndex, cor
             try {
               await firebasePatch(env, recordPath, {
                 status: "completed",
-                completedAt
+                completedAt,
+                attempts: upstreamResult.attempts
               });
               break;
             } catch (writeError) {
@@ -1117,6 +1156,50 @@ async function downloadProductFile(request, env, user, productId, fileIndex, cor
   return new Response(stream, { status: 200, headers });
 }
 
+async function fetchCloudinaryDownloadWithRetry(env, assetId, publicId, fileName) {
+  const maxAttempts = 3;
+  let lastError = null;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      // Re-sign on each attempt so every retry has a fresh timestamp and expiry.
+      const downloadUrl = await cloudinarySignedDownload(
+        env, assetId, publicId, fileName
+      );
+      const response = await fetch(downloadUrl, {
+        method: "GET",
+        redirect: "follow"
+      });
+
+      if (response.ok && response.body) {
+        return { response, attempts: attempt };
+      }
+
+      const retryableStatus = response.status === 408 ||
+        response.status === 425 || response.status === 429 ||
+        response.status >= 500;
+
+      if (!retryableStatus || attempt === maxAttempts) {
+        return { response, attempts: attempt };
+      }
+
+      // Release an unsuccessful response before retrying.
+      try { await response.body?.cancel(); } catch (_) {}
+    } catch (error) {
+      lastError = error;
+      if (attempt === maxAttempts) break;
+    }
+
+    // Short bounded backoff for temporary Cloudinary/network failures.
+    await new Promise(resolve => setTimeout(resolve, attempt * 350));
+  }
+
+  throw new HttpError(502, "Could not reach Cloudinary after " + maxAttempts + " attempts.", {
+    providerMessage: String(lastError && lastError.message || "Network request failed").slice(0, 500),
+    attempts: maxAttempts
+  });
+}
+
 async function cloudinarySignedDownload(env, assetId, publicId, fileName) {
   if (!env.CLOUDINARY_API_KEY || !env.CLOUDINARY_API_SECRET) {
     throw new HttpError(500, "Cloudinary secrets are not configured.");
@@ -1153,7 +1236,9 @@ async function getReviews(env, user, productId) {
   if (!product) throw new HttpError(404, "Product not found.");
   const eligible = await reviewEligibility(env, user.uid, productId, product);
   const reviews = await firebaseGet(env, "reviews/" + productId) || {};
-  const list = Object.keys(reviews).map(uid => Object.assign({ uid }, reviews[uid])).sort((a, b) => Number(b.createdAt || 0) - Number(a.createdAt || 0));
+  const list = Object.keys(reviews).map(uid =>
+    Object.assign({ uid, isMine: uid === user.uid }, reviews[uid])
+  ).sort((a, b) => Number(b.createdAt || 0) - Number(a.createdAt || 0));
   const total = list.reduce((sum, r) => sum + Number(r.rating || 0), 0);
   return {
     reviews: list,
@@ -1214,6 +1299,76 @@ async function submitReview(env, user, body) {
   const average = list.reduce((s, r) => s + Number(r.rating || 0), 0) / Math.max(1, list.length);
   await firebasePatch(env, "products/" + productId, { rating: Math.round(average * 10) / 10, reviewCount: list.length });
   return { success: true, review, averageRating: Math.round(average * 10) / 10, reviewCount: list.length };
+}
+
+async function editReview(env, user, body) {
+  const productId = cleanId(body.productId);
+  const rating = Number(body.rating);
+  const comment = String(body.comment || "").trim().slice(0, 2000);
+
+  if (!productId || !Number.isInteger(rating) || rating < 1 || rating > 5) {
+    throw new HttpError(400, "Product ID and a 1–5 rating are required.");
+  }
+
+  const product = await firebaseGet(env, "products/" + productId);
+  if (!product) throw new HttpError(404, "Product not found.");
+
+  const reviewPath = "reviews/" + productId + "/" + user.uid;
+  const existing = await firebaseGet(env, reviewPath);
+  if (!existing) throw new HttpError(404, "Your review was not found.");
+
+  const review = Object.assign({}, existing, {
+    buyerUid: user.uid,
+    rating,
+    comment,
+    updatedAt: now()
+  });
+
+  await firebasePut(env, reviewPath, review);
+  const stats = await refreshProductReviewStats(env, productId);
+  return {
+    success: true,
+    message: "Review updated.",
+    review: Object.assign({ uid: user.uid, isMine: true }, review),
+    averageRating: stats.averageRating,
+    reviewCount: stats.reviewCount
+  };
+}
+
+async function deleteReview(env, user, productId) {
+  const product = await firebaseGet(env, "products/" + productId);
+  if (!product) throw new HttpError(404, "Product not found.");
+
+  const reviewPath = "reviews/" + productId + "/" + user.uid;
+  const existing = await firebaseGet(env, reviewPath);
+  if (!existing) throw new HttpError(404, "Your review was not found.");
+
+  // The Firebase path is keyed by the authenticated user's UID, so a user
+  // cannot delete another buyer's review by changing a request parameter.
+  await firebaseDelete(env, reviewPath);
+  const stats = await refreshProductReviewStats(env, productId);
+  return {
+    success: true,
+    message: "Review deleted.",
+    averageRating: stats.averageRating,
+    reviewCount: stats.reviewCount
+  };
+}
+
+async function refreshProductReviewStats(env, productId) {
+  const all = await firebaseGet(env, "reviews/" + productId) || {};
+  const list = Object.values(all).filter(r => r && typeof r === "object");
+  const total = list.reduce((sum, review) => sum + Number(review.rating || 0), 0);
+  const averageRating = list.length
+    ? Math.round(total / list.length * 10) / 10
+    : 0;
+
+  await firebasePatch(env, "products/" + productId, {
+    rating: averageRating,
+    reviewCount: list.length
+  });
+
+  return { averageRating, reviewCount: list.length };
 }
 
 // ------------------------- Seller wallets / withdrawals -------------------------
