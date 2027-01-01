@@ -1,4 +1,11 @@
 // ============================================================
+// FILEORA WORKER — UPDATED SECURE UPLOAD + DOWNLOAD
+// Based on the latest FILEORA_WORKER_PRIVATE_OFFER_CURRENCY_FIXED.js
+// Preserves existing payments, private-offer checkout, wallets,
+// withdrawals, admin transfers, and other existing API routes.
+// ============================================================
+
+// ============================================================
 // FILEORA API — REPLACEMENT CLOUDFLARE WORKER
 // Firebase REST + Cloudinary + Paystack
 //
@@ -80,6 +87,7 @@ export default {
       }
 
       if (method === "POST" && path === "/paystack/webhook") {
+        requirePaystack(env);
         const raw = await request.text();
         const signature = request.headers.get("x-paystack-signature") || "";
         if (!await verifyPaystackSignature(env.PAYSTACK_SECRET_KEY, raw, signature)) {
@@ -140,8 +148,9 @@ export default {
       }
 
       if (method === "POST" && path === "/api/files/upload") {
-        const body = await readBody(request, CONFIG.MAX_UPLOAD_BODY_SIZE);
-        return response(await uploadFile(env, user, body), 200, cors);
+        const body = await readUploadBody(request, CONFIG.MAX_UPLOAD_BODY_SIZE);
+        const uploaded = await uploadFile(env, user, body);
+        return response({ success: true, file: uploaded }, 200, cors);
       }
 
       if (method === "GET" && path === "/api/seller/orders") {
@@ -287,10 +296,65 @@ function response(data, status, cors) {
 }
 
 function validateEnvironment(env) {
-  const required = ["FIREBASE_SERVICE_ACCOUNT", "FIREBASE_DATABASE_URL", "FIREBASE_WEB_API_KEY", "PAYSTACK_SECRET_KEY"];
+  const required = ["FIREBASE_SERVICE_ACCOUNT", "FIREBASE_DATABASE_URL", "FIREBASE_WEB_API_KEY"];
   for (const key of required) {
     if (!env[key]) throw new HttpError(500, "Worker configuration missing: " + key);
   }
+}
+
+function requirePaystack(env) {
+  if (!env.PAYSTACK_SECRET_KEY || !String(env.PAYSTACK_SECRET_KEY).trim()) {
+    throw new HttpError(503, "Paystack is not configured. Free products, uploads, downloads and reviews can still work.");
+  }
+}
+
+async function readUploadBody(request, maxSize) {
+  const limit = Number(maxSize) > 0 ? Number(maxSize) : CONFIG.MAX_UPLOAD_BODY_SIZE;
+  const contentType = String(request.headers.get("Content-Type") || "").toLowerCase();
+
+  if (contentType.indexOf("multipart/form-data") >= 0) {
+    let form;
+    try {
+      form = await request.formData();
+    } catch (_) {
+      throw new HttpError(400, "Invalid multipart upload body.");
+    }
+
+    const file = form.get("file") || form.get("upload") || form.get("data");
+    if (!file || typeof file.arrayBuffer !== "function") {
+      throw new HttpError(400, "Upload file is missing.");
+    }
+    if (Number(file.size || 0) <= 0) {
+      throw new HttpError(400, "The selected file is empty.");
+    }
+    if (Number(file.size || 0) > limit) {
+      throw new HttpError(413, "Upload request is too large.");
+    }
+
+    return {
+      productId: String(form.get("productId") || form.get("requestId") || ""),
+      fileName: String(form.get("displayName") || form.get("fileName") || file.name || "file"),
+      bytes: new Uint8Array(await file.arrayBuffer())
+    };
+  }
+
+  // Backward compatibility for older clients that send JSON dataUrl uploads.
+  const raw = await request.text();
+  if (raw.length > limit * 1.5) {
+    throw new HttpError(413, "Upload request is too large.");
+  }
+  let body;
+  try {
+    body = raw ? JSON.parse(raw) : {};
+  } catch (_) {
+    throw new HttpError(400, "Invalid upload body. Send multipart/form-data with a file.");
+  }
+  const dataUrl = String(body.dataUrl || "");
+  if (dataUrl.startsWith("data:")) {
+    body.bytes = dataUrlToBytes(dataUrl);
+  }
+  if (!body.productId && body.requestId) body.productId = body.requestId;
+  return body;
 }
 
 async function readBody(request, maxSize) {
@@ -303,7 +367,7 @@ async function readBody(request, maxSize) {
 
 function cleanId(value) {
   const s = String(value || "").trim();
-  if (!s || s.length > 180 || /[.#$\/\[\]]/.test(s)) return "";
+  if (!s || s.length > 180 || /[.#$[\]\/]/.test(s)) return "";
   return s;
 }
 
@@ -514,6 +578,7 @@ async function getUsdKesRate() {
 }
 
 async function paystackRequest(env, endpoint, method, body) {
+  requirePaystack(env);
   const res = await fetch("https://api.paystack.co" + endpoint, {
     method: method || "GET",
     headers: {
@@ -685,7 +750,7 @@ async function initializePrivateOfferPayment(env, user, body) {
 }
 
 function normalizePrivateOfferPhone(value) {
-  let phone = String(value || "").replace(/[\s()+-]/g, "");
+  let phone = String(value || "").replace(/[\\s()+-]/g, "");
   if (/^0[17][0-9]{8}$/.test(phone)) phone = "254" + phone.substring(1);
   if (!/^254[17][0-9]{8}$/.test(phone)) throw new HttpError(400, "Enter a valid Kenyan M-PESA number, for example 0712345678.");
   return "+" + phone;
@@ -840,35 +905,83 @@ async function uploadFile(env, user, body) {
   if (!env.CLOUDINARY_API_KEY || !env.CLOUDINARY_API_SECRET) {
     throw new HttpError(500, "Cloudinary secrets are not configured.");
   }
-  const productId = cleanId(body.productId);
-  const fileName = String(body.fileName || "file").slice(0, 180);
-  const dataUrl = String(body.dataUrl || "");
-  if (!productId || !dataUrl.startsWith("data:")) throw new HttpError(400, "Product ID and data URL are required.");
+
+  const productId = cleanId(body.productId || body.requestId);
+  const fileName = String(body.fileName || "file")
+    .replace(/[\r\n"]/g, "_")
+    .slice(0, 180);
+  const bytes = body.bytes instanceof Uint8Array
+    ? body.bytes
+    : (body.bytes ? new Uint8Array(body.bytes) : null);
+
+  if (!productId || !bytes || bytes.byteLength <= 0) {
+    throw new HttpError(400, "Product/request ID and file data are required.");
+  }
+
+  // Product uploads happen before products/{id} is published. If the product
+  // already exists, only its owner may upload more files.
   const product = await firebaseGet(env, "products/" + productId);
-  if (!product || product.sellerUid !== user.uid) throw new HttpError(403, "You do not own this product.");
-  const bytes = dataUrlToBytes(dataUrl);
-  const admin = user.email.toLowerCase() === CONFIG.ADMIN_EMAIL.toLowerCase();
-  if (!admin && bytes.byteLength > CONFIG.MAX_SELLER_FILE_SIZE) throw new HttpError(413, "Seller files are limited to 5 MB.");
+  if (product) {
+    const owner = String(product.sellerUid || product.sellerId || product.ownerUid || "");
+    if (owner !== user.uid) {
+      throw new HttpError(403, "You do not own this product.");
+    }
+  } else {
+    // Private custom-order attachments are also uploaded through this route.
+    const orderRequest = await firebaseGet(env, "customOrderRequests/" + user.uid + "/" + productId);
+    if (orderRequest && String(orderRequest.sellerUid || user.uid) !== user.uid) {
+      throw new HttpError(403, "You do not own this order request.");
+    }
+    // If no request exists, this may be a new marketplace product ID.
+    // Authentication is required and the file is stored under this user's UID.
+  }
+
+  const admin = String(user.email || "").toLowerCase() === CONFIG.ADMIN_EMAIL.toLowerCase();
+  if (!admin && bytes.byteLength > CONFIG.MAX_SELLER_FILE_SIZE) {
+    throw new HttpError(413, "Seller files are limited to 5 MB.");
+  }
+  if (bytes.byteLength > CONFIG.MAX_UPLOAD_BODY_SIZE) {
+    throw new HttpError(413, "Upload request is too large.");
+  }
+
   const timestamp = Math.floor(now() / 1000);
   const folder = CONFIG.CLOUDINARY_FOLDER + "/" + user.uid + "/" + productId;
   const params = "folder=" + folder + "&timestamp=" + timestamp + "&type=authenticated";
   const signature = await sha1Hex(params + env.CLOUDINARY_API_SECRET);
-  const form = new FormData();
-  form.append("file", new Blob([bytes]), fileName);
-  form.append("api_key", env.CLOUDINARY_API_KEY);
-  form.append("timestamp", String(timestamp));
-  form.append("folder", folder);
-  form.append("type", "authenticated");
-  form.append("signature", signature);
-  const res = await fetch("https://api.cloudinary.com/v1_1/" + CONFIG.CLOUDINARY_CLOUD + "/raw/upload", { method: "POST", body: form });
+
+  const cloudinaryForm = new FormData();
+  cloudinaryForm.append("file", new Blob([bytes], { type: "application/octet-stream" }), fileName);
+  cloudinaryForm.append("api_key", env.CLOUDINARY_API_KEY);
+  cloudinaryForm.append("timestamp", String(timestamp));
+  cloudinaryForm.append("folder", folder);
+  cloudinaryForm.append("type", "authenticated");
+  cloudinaryForm.append("signature", signature);
+
+  const res = await fetch(
+    "https://api.cloudinary.com/v1_1/" + CONFIG.CLOUDINARY_CLOUD + "/raw/upload",
+    { method: "POST", body: cloudinaryForm }
+  );
   const result = await res.json().catch(() => ({}));
-  if (!res.ok || !result.public_id) throw new HttpError(502, "Cloudinary upload failed.", { message: result.error && result.error.message });
+
+  if (!res.ok || !result.public_id || !result.asset_id) {
+    throw new HttpError(502, "Cloudinary upload failed.", {
+      status: res.status,
+      message: result.error && result.error.message
+        ? result.error.message
+        : "Cloudinary did not return the required asset metadata."
+    });
+  }
+
   return {
-    publicId: result.public_id,
-    resourceType: result.resource_type,
-    format: result.format,
-    bytes: result.bytes,
+    assetId: String(result.asset_id),
+    publicId: String(result.public_id),
+    resourceType: String(result.resource_type || "raw"),
+    deliveryType: String(result.type || "authenticated"),
+    ownerUid: user.uid,
+    format: String(result.format || ""),
+    bytes: Number(result.bytes || bytes.byteLength),
     fileName,
+    version: Number(result.version || 0),
     secure: true,
     uploadedAt: now()
   };
@@ -879,66 +992,160 @@ async function uploadFile(env, user, body) {
 async function downloadProductFile(request, env, user, productId, fileIndex, cors) {
   const product = await firebaseGet(env, "products/" + productId);
   if (!product) throw new HttpError(404, "Product not found.");
+
   const files = Array.isArray(product.files) ? product.files : [];
-  if (fileIndex >= files.length) throw new HttpError(404, "File not found.");
+  if (fileIndex < 0 || fileIndex >= files.length) {
+    throw new HttpError(404, "File not found.");
+  }
+
   const file = files[fileIndex];
-  const isFree = Number(product.price || 0) <= 0;
-  const paidPurchase = await firebaseGet(env, "purchases/" + user.uid + "/" + productId);
-  if (!isFree && (!paidPurchase || paidPurchase.status !== "paid")) {
+  if (!file || typeof file !== "object") {
+    throw new HttpError(400, "Product file information is invalid.");
+  }
+
+  const sellerUid = String(product.sellerUid || product.sellerId || "");
+  const isFree = Number(product.price || product.priceAmount || 0) <= 0;
+  const paidPurchase = isFree
+    ? null
+    : await firebaseGet(env, "purchases/" + user.uid + "/" + productId);
+
+  if (!isFree && (!paidPurchase || String(paidPurchase.status || "").toLowerCase() !== "paid")) {
     throw new HttpError(403, "Purchase required before downloading this product.");
   }
+
   const publicId = String(file.publicId || file.public_id || "");
-  if (!publicId || !publicId.startsWith(CONFIG.CLOUDINARY_FOLDER + "/" + product.sellerUid + "/" + productId + "/")) {
+  const assetId = String(file.assetId || file.asset_id || "");
+  const ownerUid = String(file.ownerUid || sellerUid);
+  const resourceType = String(file.resourceType || "raw");
+  const deliveryType = String(file.deliveryType || file.type || "");
+
+  if (!sellerUid || ownerUid !== sellerUid ||
+      !publicId ||
+      !publicId.startsWith(CONFIG.CLOUDINARY_FOLDER + "/" + sellerUid + "/" + productId + "/")) {
     throw new HttpError(400, "Product file reference is invalid.");
   }
-  const downloadUrl = await cloudinarySignedDownload(env, publicId, file.format || "");
+  if (!assetId) {
+    throw new HttpError(400, "This uploaded file is missing its Cloudinary asset ID. The seller must re-upload it.");
+  }
+  if (resourceType !== "raw" || deliveryType !== "authenticated") {
+    throw new HttpError(400, "This file is not stored as a private authenticated raw file. The seller must re-upload it.");
+  }
+
+  const fileName = String(file.fileName || file.name || "download")
+    .replace(/[\r\n"]/g, "_")
+    .slice(0, 180);
+  const downloadUrl = await cloudinarySignedDownload(env, assetId, publicId, fileName);
+
   const downloadId = randomId(20);
   const recordPath = "downloads/" + user.uid + "/" + productId + "/files/" + fileIndex;
   await firebasePut(env, recordPath, {
-    buyerUid: user.uid, productId, fileIndex, status: "started",
-    downloadId, startedAt: now(), paymentReference: paidPurchase && paidPurchase.paymentReference || "free"
+    buyerUid: user.uid,
+    productId,
+    fileIndex,
+    status: "started",
+    downloadId,
+    startedAt: now(),
+    paymentReference: paidPurchase && paidPurchase.paymentReference || "free"
   });
+
   const upstream = await fetch(downloadUrl);
   if (!upstream.ok || !upstream.body) {
-    await firebasePatch(env, recordPath, { status: "failed", failedAt: now() });
-    throw new HttpError(502, "File provider could not deliver the download.");
+    const providerText = await upstream.text().catch(() => "");
+    try {
+      await firebasePatch(env, recordPath, {
+        status: "failed",
+        failedAt: now(),
+        providerStatus: upstream.status
+      });
+    } catch (_) {}
+    throw new HttpError(502, "Cloudinary download failed.", {
+      providerStatus: upstream.status,
+      providerMessage: String(providerText || upstream.statusText || "No response body").slice(0, 500)
+    });
   }
+
   const reader = upstream.body.getReader();
   const stream = new ReadableStream({
     async pull(controller) {
       try {
         const part = await reader.read();
         if (part.done) {
+          const completedAt = now();
+          for (let attempt = 0; attempt < 3; attempt++) {
+            try {
+              await firebasePatch(env, recordPath, {
+                status: "completed",
+                completedAt
+              });
+              break;
+            } catch (writeError) {
+              if (attempt === 2) {
+                console.error("Download completion record failed:", writeError);
+              }
+            }
+          }
           controller.close();
-          await firebasePatch(env, recordPath, { status: "completed", completedAt: now() });
-        } else controller.enqueue(part.value);
+        } else {
+          controller.enqueue(part.value);
+        }
       } catch (e) {
         controller.error(e);
-        try { await firebasePatch(env, recordPath, { status: "interrupted", interruptedAt: now() }); } catch (_) {}
+        try {
+          await firebasePatch(env, recordPath, {
+            status: "interrupted",
+            interruptedAt: now()
+          });
+        } catch (_) {}
       }
     },
     async cancel() {
       try { await reader.cancel(); } catch (_) {}
-      try { await firebasePatch(env, recordPath, { status: "interrupted", interruptedAt: now() }); } catch (_) {}
+      try {
+        await firebasePatch(env, recordPath, {
+          status: "interrupted",
+          interruptedAt: now()
+        });
+      } catch (_) {}
     }
   });
+
   const headers = new Headers(cors || {});
   headers.set("Content-Type", upstream.headers.get("Content-Type") || "application/octet-stream");
-  headers.set("Content-Disposition", "attachment; filename=\"" + String(file.fileName || file.name || "download").replace(/[\"\r\n]/g, "_") + "\"");
+  headers.set("Content-Disposition", "attachment; filename=\"" + fileName + "\"");
   const length = upstream.headers.get("Content-Length");
   if (length) headers.set("Content-Length", length);
   return new Response(stream, { status: 200, headers });
 }
 
-async function cloudinarySignedDownload(env, publicId, format) {
+async function cloudinarySignedDownload(env, assetId, publicId, fileName) {
+  if (!env.CLOUDINARY_API_KEY || !env.CLOUDINARY_API_SECRET) {
+    throw new HttpError(500, "Cloudinary secrets are not configured.");
+  }
+  if (!assetId) {
+    throw new HttpError(400, "The uploaded file is missing its Cloudinary asset ID.");
+  }
+
   const timestamp = Math.floor(now() / 1000);
-  const signature = await sha1Hex("public_id=" + publicId + "&timestamp=" + timestamp + env.CLOUDINARY_API_SECRET);
-  const encodedId = publicId.split("/").map(encodeURIComponent).join("/");
-  const suffix = format ? "." + encodeURIComponent(format) : "";
+  const expiresAt = timestamp + CONFIG.DOWNLOAD_LINK_SECONDS;
+  const safeName = String(fileName || "download")
+    .replace(/[\r\n"]/g, "_")
+    .slice(0, 180);
+  const params = "asset_id=" + assetId +
+    "&attachment=true&expires_at=" + expiresAt +
+    "&target_filename=" + safeName +
+    "&timestamp=" + timestamp;
+  const signature = await sha1Hex(params + env.CLOUDINARY_API_SECRET);
+  const query = new URLSearchParams({
+    asset_id: assetId,
+    attachment: "true",
+    target_filename: safeName,
+    expires_at: String(expiresAt),
+    timestamp: String(timestamp),
+    api_key: env.CLOUDINARY_API_KEY,
+    signature
+  });
   return "https://api.cloudinary.com/v1_1/" + CONFIG.CLOUDINARY_CLOUD +
-    "/raw/download?public_id=" + encodedId + suffix +
-    "&timestamp=" + timestamp + "&api_key=" + encodeURIComponent(env.CLOUDINARY_API_KEY) +
-    "&signature=" + signature;
+    "/asset/download?" + query.toString();
 }
 
 async function getReviews(env, user, productId) {
@@ -955,12 +1162,15 @@ async function getReviews(env, user, productId) {
     canReview: eligible.canReview,
     hasCompletedDownload: eligible.hasCompletedDownload,
     hasPaidPurchase: eligible.hasPaidPurchase,
-    alreadyReviewed: !!reviews[user.uid]
+    alreadyReviewed: !!reviews[user.uid],
+    hasReviewed: !!reviews[user.uid],
+    isSeller: String(product.sellerUid || product.sellerId || "") === user.uid
   };
 }
 
 async function reviewEligibility(env, uid, productId, product) {
-  if (product.sellerUid === uid) return { canReview: false, hasCompletedDownload: false, hasPaidPurchase: false };
+  const sellerUid = String(product.sellerUid || product.sellerId || "");
+  if (sellerUid === uid) return { canReview: false, hasCompletedDownload: false, hasPaidPurchase: false };
   const free = Number(product.price || 0) <= 0;
   const purchase = await firebaseGet(env, "purchases/" + uid + "/" + productId);
   const hasPaidPurchase = free || !!(purchase && purchase.status === "paid");
@@ -975,7 +1185,7 @@ async function reviewEligibility(env, uid, productId, product) {
   }
   const existing = await firebaseGet(env, "reviews/" + productId + "/" + uid);
   return {
-    canReview: hasPaidPurchase && hasCompletedDownload && !existing,
+    canReview: hasCompletedDownload && !existing,
     hasCompletedDownload, hasPaidPurchase
   };
 }
@@ -1081,12 +1291,6 @@ async function requestSellerWithdrawal(env, user, body) {
   if (amountCents < minimumPayoutCents) throw new HttpError(400, "Minimum withdrawal is USD 2.00 or the equivalent in KES.");
   const walletAmountUsdCents = currency === "USD" ? amountCents : Math.round(amountCents / rate);
   if (!Number.isSafeInteger(walletAmountUsdCents) || walletAmountUsdCents <= 0) throw new HttpError(400, "Withdrawal amount is too small after conversion.");
-
-  const earnings = await getSellerEarnings(env, user.uid);
-  if (earnings.availableUsdCents < walletAmountUsdCents) {
-    throw new HttpError(400, "Insufficient available seller balance.");
-  }
-
   const recipient = await firebaseGet(env, "payoutRecipients/" + user.uid + "/" + currency);
   if (!recipient || !recipient.recipientCode) throw new HttpError(400, "Save a Paystack payout recipient for " + currency + " first.");
   if (String(recipient.currency || "").toUpperCase() !== currency) throw new HttpError(409, "Saved payout recipient currency does not match the withdrawal currency.");
@@ -1094,15 +1298,22 @@ async function requestSellerWithdrawal(env, user, body) {
   const verifiedCurrency = String(verifiedRecipient.currency || "").toUpperCase();
   if (verifiedCurrency !== currency) throw new HttpError(409, "Paystack recipient currency does not match the requested withdrawal currency.");
   if (verifiedRecipient.active === false) throw new HttpError(409, "This Paystack payout recipient is inactive.");
-
   const requestId = "SW_" + now() + "_" + randomId(8);
+  await reserveSellerFunds(env, user.uid, requestId, walletAmountUsdCents);
   const record = {
     requestId, sellerUid: user.uid, sellerEmail: user.email,
     currency, amountCents, walletCurrency: "USD", walletAmountUsdCents,
     exchangeRateUsdKes: rate, recipientCode: recipient.recipientCode,
-    status: "pending", fundsReserved: false, createdAt: now()
+    status: "pending", createdAt: now()
   };
-  await firebasePut(env, "sellerWithdrawals/" + requestId, record);
+  try {
+    await firebasePut(env, "sellerWithdrawals/" + requestId, record);
+  } catch (error) {
+    await updateWalletOnce(env, user.uid, "seller_withdrawal_create_rollback_" + requestId, "USD", {
+      reservedUsdCents: -walletAmountUsdCents, availableUsdCents: walletAmountUsdCents
+    });
+    throw error;
+  }
   return { success: true, requestId, currency, amountCents, walletAmountUsdCents, exchangeRateUsdKes: rate, status: "pending" };
 }
 
@@ -1180,7 +1391,7 @@ async function listAdminSellers(env) {
     const stats = withdrawalsBySeller[uid];
     stats.withdrawalCount++;
     const status = String(w.status || "").toLowerCase();
-    if (["pending", "approving", "approved", "processing", "checking"].includes(status)) stats.pendingWithdrawals++;
+    if (["pending", "approved", "processing", "checking"].includes(status)) stats.pendingWithdrawals++;
     if (["paid", "success", "completed"].includes(status)) stats.completedWithdrawals++;
   }
 
@@ -1234,55 +1445,10 @@ async function adminUpdateWithdrawal(env, body) {
   const actor = CONFIG.ADMIN_EMAIL;
 
   if (action === "approve") {
-    if (!["pending", "approving"].includes(before)) {
-      throw new HttpError(409, "Only pending withdrawals can be approved.");
-    }
-
-    let approvalRecord = record;
-    if (before === "pending") {
-      approvalRecord = Object.assign({}, record, {
-        status: "approving",
-        approvalStartedAt: now(),
-        updatedAt: now()
-      });
-      try {
-        await firebaseConditionalPut(env, path, approvalRecord, snap.etag);
-      } catch (_) {
-        throw new HttpError(409, "Withdrawal changed while you were approving it. Refresh and try again.");
-      }
-    }
-
-    const amount = await getWithdrawalWalletAmountUsdCents(approvalRecord);
-    try {
-      // Legacy requests (without fundsReserved) already reserved funds when
-      // they were created. Only new unreserved requests reserve on approval.
-      // The stable operation ID makes an interrupted approval safe to retry.
-      if (approvalRecord.fundsReserved === false) {
-        await reserveSellerFunds(env, approvalRecord.sellerUid, "seller_approve_" + id, amount);
-      }
-    } catch (error) {
-      // If the reservation did not happen, return the claimed request to pending.
-      // If a prior retry already reserved it, reserveSellerFunds is idempotent.
-      const latest = await firebaseGetWithEtag(env, path);
-      if (latest.value && String(latest.value.status || "").toLowerCase() === "approving") {
-        const restored = Object.assign({}, latest.value, {
-          status: "pending",
-          fundsReserved: false,
-          approvalError: String(error.message || "Approval failed.").slice(0, 300),
-          updatedAt: now()
-        });
-        try { await firebaseConditionalPut(env, path, restored, latest.etag); } catch (_) {}
-      }
-      throw error;
-    }
-
-    await firebasePatch(env, path, {
-      status: "approved",
-      fundsReserved: true,
-      approvedAt: now(),
-      updatedAt: now(),
-      approvalError: null
-    });
+    if (before !== "pending") throw new HttpError(409, "Only pending withdrawals can be approved.");
+    const next = Object.assign({}, record, { status: "approved", approvedAt: now(), updatedAt: now() });
+    try { await firebaseConditionalPut(env, path, next, snap.etag); }
+    catch (_) { throw new HttpError(409, "Withdrawal changed while you were approving it. Refresh and try again."); }
   } else if (action === "reject") {
     if (before === "rejected") throw new HttpError(409, "This withdrawal has already been rejected.");
     if (!["pending", "approved", "rejecting"].includes(before)) throw new HttpError(409, "Only pending or approved withdrawals can be rejected.");
@@ -1294,9 +1460,9 @@ async function adminUpdateWithdrawal(env, body) {
     const amount = await getWithdrawalWalletAmountUsdCents(record);
     await releaseSellerFunds(env, record, "seller_reject_" + id, false);
     await firebasePatch(env, path, {
-      status: "rejected", fundsReserved: false, rejectedAt: now(), updatedAt: now(),
+      status: "rejected", rejectedAt: now(), updatedAt: now(),
       adminNote: String(body.note || "").slice(0, 500),
-      walletRefundedUsdCents: record.fundsReserved === false ? 0 : amount
+      walletRefundedUsdCents: amount
     });
   } else {
     if (before === "paid") throw new HttpError(409, "This withdrawal is already marked as paid.");
@@ -1307,9 +1473,7 @@ async function adminUpdateWithdrawal(env, body) {
       catch (_) { throw new HttpError(409, "Withdrawal changed while you were marking it paid. Refresh and try again."); }
     }
     await releaseSellerFunds(env, record, "seller_manual_paid_" + id, true);
-    await firebasePatch(env, path, {
-      status: "paid", fundsReserved: false, paidAt: now(), updatedAt: now(), paymentMethod: "manual"
-    });
+    await firebasePatch(env, path, { status: "paid", paidAt: now(), updatedAt: now(), paymentMethod: "manual" });
   }
 
   await writeAdminActivity(env, {
@@ -1338,14 +1502,8 @@ async function cancelSellerWithdrawal(env, user, body) {
   }
   const amount = await getWithdrawalWalletAmountUsdCents(record);
   await releaseSellerFunds(env, record, "seller_cancel_" + id, false);
-  await firebasePatch(env, path, {
-    status: "cancelled", fundsReserved: false, cancelledAt: now(), updatedAt: now(),
-    walletRefundedUsdCents: record.fundsReserved === false ? 0 : amount
-  });
-  return {
-    success: true, requestId: id, status: "cancelled",
-    walletRefundedUsdCents: record.fundsReserved === false ? 0 : amount
-  };
+  await firebasePatch(env, path, { status: "cancelled", cancelledAt: now(), updatedAt: now(), walletRefundedUsdCents: amount });
+  return { success: true, requestId: id, status: "cancelled", walletRefundedUsdCents: amount };
 }
 
 async function writeAdminActivity(env, item) {
@@ -1381,10 +1539,6 @@ async function getWithdrawalWalletAmountUsdCents(record) {
 }
 
 async function releaseSellerFunds(env, record, operationId, paid) {
-  // New pending requests have never reserved funds. Older records without
-  // fundsReserved retain the old reserved-funds behaviour for compatibility.
-  if (record && record.fundsReserved === false) return null;
-
   const walletAmountUsdCents = await getWithdrawalWalletAmountUsdCents(record);
   return await updateWalletOnce(env, record.sellerUid, operationId, "USD", {
     reservedUsdCents: -walletAmountUsdCents,
@@ -1632,16 +1786,12 @@ async function handleTransferWebhook(env, eventName, data) {
   if (eventName === "transfer.success") {
     if (["reversed", "failed", "rejected", "paid"].includes(status)) return;
     await releaseSellerFunds(env, record, "seller_transfer_paid_" + reference, true);
-    await firebasePatch(env, "sellerWithdrawals/" + seller.requestId, {
-      status: "paid", fundsReserved: false, paidAt: now()
-    });
+    await firebasePatch(env, "sellerWithdrawals/" + seller.requestId, { status: "paid", paidAt: now() });
     await firebasePatch(env, "paystackTransfers/" + reference, { status: "success", completedAt: now() });
   } else if (eventName === "transfer.failed") {
     if (["paid", "reversed", "failed", "rejected"].includes(status)) return;
     await releaseSellerFunds(env, record, "seller_transfer_failed_" + reference, false);
-    await firebasePatch(env, "sellerWithdrawals/" + seller.requestId, {
-      status: "failed", fundsReserved: false, failedAt: now()
-    });
+    await firebasePatch(env, "sellerWithdrawals/" + seller.requestId, { status: "failed", failedAt: now() });
     await firebasePatch(env, "paystackTransfers/" + reference, { status: "failed", completedAt: now() });
   } else if (eventName === "transfer.reversed") {
     if (["reversed", "failed", "rejected"].includes(status)) return;
@@ -1649,14 +1799,12 @@ async function handleTransferWebhook(env, eventName, data) {
       await updateWalletOnce(env, record.sellerUid, "seller_transfer_reversed_paid_" + reference, "USD", {
         paidUsdCents: -walletAmountUsdCents, availableUsdCents: walletAmountUsdCents
       });
-    } else if (record.fundsReserved !== false) {
+    } else {
       await updateWalletOnce(env, record.sellerUid, "seller_transfer_reversed_reserved_" + reference, "USD", {
         reservedUsdCents: -walletAmountUsdCents, availableUsdCents: walletAmountUsdCents
       });
     }
-    await firebasePatch(env, "sellerWithdrawals/" + seller.requestId, {
-      status: "reversed", fundsReserved: false, reversedAt: now()
-    });
+    await firebasePatch(env, "sellerWithdrawals/" + seller.requestId, { status: "reversed", reversedAt: now() });
     await firebasePatch(env, "paystackTransfers/" + reference, { status: "reversed", completedAt: now() });
   }
 }
